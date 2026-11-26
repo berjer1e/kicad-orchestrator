@@ -1,9 +1,4 @@
-"""Deterministic KiCad 10 schematic generator.
-
-The generator intentionally emits a small embedded-symbol schematic from
-structured component/pin/net data. The model supplies the design manifest;
-this module owns UUIDs, symbol syntax, pin geometry, labels, and instances.
-"""
+"""Deterministic KiCad 10 schematic generator with valid unit symbols, 2.54mm grid auto-layout, and outward wire stubs."""
 
 from __future__ import annotations
 
@@ -15,25 +10,36 @@ from typing import Any
 
 
 VERSION = "20260306"
+GRID_MM = 2.54
 
 
 def _uid() -> str:
+    """Return a new UUID4 string."""
     return str(uuid.uuid4())
 
 
 def _fmt(value: float) -> str:
+    """Format a coordinate value without trailing zeros."""
     return f"{float(value):.4f}".rstrip("0").rstrip(".") or "0"
 
 
+def _snap(value: float) -> float:
+    """Snap a millimeter coordinate to the nearest `2.54 mm` (100 mil) KiCad schematic grid."""
+    return round(round(float(value) / GRID_MM) * GRID_MM, 4)
+
+
 def _esc(value: str) -> str:
+    """Escape backslashes and double quotes for S-expression strings."""
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _font() -> str:
+    """Return standard `1.27 mm` KiCad schematic font block."""
     return "\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)"
 
 
 def _property(name: str, value: str, x: float, y: float, hidden: bool = False) -> str:
+    """Format a schematic `(property ...)` S-expression block."""
     hide = "\n\t\t\t(hide yes)" if hidden else ""
     return (
         f'\t\t(property "{_esc(name)}" "{_esc(value)}"\n'
@@ -47,6 +53,7 @@ def _property(name: str, value: str, x: float, y: float, hidden: bool = False) -
 
 
 def _pin(pin: dict[str, Any], x: float, y: float, angle: int) -> str:
+    """Format a symbol `(pin ...)` definition in symbol-local coordinates."""
     number = _esc(str(pin["number"]))
     name = _esc(str(pin.get("name", number)))
     electrical = str(pin.get("electrical_type", "passive"))
@@ -65,6 +72,8 @@ def _pin(pin: dict[str, Any], x: float, y: float, angle: int) -> str:
 
 
 def _symbol_definition(lib_id: str, value: str, pins: list[dict[str, Any]]) -> str:
+    """Emit a KiCad 10 `(symbol ...)` library definition with unprefixed `_0_1` / `_1_1` unit sub-symbols."""
+    unit_base = lib_id.split(":", 1)[-1]
     left = [pin for index, pin in enumerate(pins) if index % 2 == 0]
     right = [pin for index, pin in enumerate(pins) if index % 2 == 1]
     height = max(5.08, (max(len(left), len(right)) + 1) * 2.54)
@@ -80,7 +89,7 @@ def _symbol_definition(lib_id: str, value: str, pins: list[dict[str, Any]]) -> s
         _property("Footprint", "", 0, 0, True),
         _property("Datasheet", "", 0, 0, True),
         _property("Description", "", 0, 0, True),
-        f'\t\t\t(symbol "{_esc(lib_id)}_0_1"',
+        f'\t\t\t(symbol "{_esc(unit_base)}_0_1"',
         "\t\t\t\t(rectangle",
         f"\t\t\t\t\t(start -7.62 {_fmt(height)})",
         f"\t\t\t\t\t(end 7.62 -{_fmt(height)})",
@@ -88,7 +97,7 @@ def _symbol_definition(lib_id: str, value: str, pins: list[dict[str, Any]]) -> s
         "\t\t\t\t\t(fill (type background))",
         "\t\t\t\t)",
         "\t\t\t)",
-        f'\t\t\t(symbol "{_esc(lib_id)}_1_1"',
+        f'\t\t\t(symbol "{_esc(unit_base)}_1_1"',
     ]
     for index, pin in enumerate(left):
         blocks.append(_pin(pin, -12.7, (len(left) - 1 - index) * 2.54, 0))
@@ -98,16 +107,44 @@ def _symbol_definition(lib_id: str, value: str, pins: list[dict[str, Any]]) -> s
     return "\n".join(blocks)
 
 
+def _auto_place_components(components: list[dict[str, Any]], start_y: float = 38.1) -> dict[str, tuple[float, float]]:
+    """Assign `2.54 mm`-grid-aligned `(x, y)` coordinates to components, auto-tiling any without explicit `at`."""
+    coords: dict[str, tuple[float, float]] = {}
+    col_x = [45.72, 106.68, 167.64, 228.60]
+    col_y = [_snap(start_y) for _ in col_x]
+    auto_idx = 0
+
+    for comp in components:
+        ref = str(comp["reference"])
+        if "at" in comp and isinstance(comp["at"], (list, tuple)) and len(comp["at"]) >= 2:
+            coords[ref] = (_snap(float(comp["at"][0])), _snap(float(comp["at"][1])))
+            continue
+        pins = comp.get("pins", [])
+        n_rows = max(2, (len(pins) + 1) // 2)
+        sym_half_h = _snap(max(5.08, (n_rows + 1) * 2.54))
+        c_idx = auto_idx % len(col_x)
+        auto_idx += 1
+        cy = _snap(col_y[c_idx] + sym_half_h)
+        coords[ref] = (col_x[c_idx], cy)
+        col_y[c_idx] = _snap(cy + sym_half_h + 12.7)
+    return coords
+
+
 def _instance(
     project_uuid: str,
     project_name: str,
     component: dict[str, Any],
     lib_id: str,
     pin_uuids: dict[str, str],
+    xy: tuple[float, float],
 ) -> str:
+    """Emit a placed `(symbol ...)` instance block on the schematic sheet."""
     reference = str(component["reference"])
     value = str(component.get("value", lib_id.split(":")[-1]))
-    x, y = component.get("at", [50, 50])
+    x, y = xy
+    pins = component["pins"]
+    n_side = max(1, (len(pins) + 1) // 2)
+    half_h = max(5.08, (n_side + 1) * 2.54)
     footprint = str(component.get("footprint", ""))
     lines = [
         "\t(symbol",
@@ -122,13 +159,13 @@ def _instance(
         "\t\t(dnp no)",
         "\t\t(fields_autoplaced yes)",
         f'\t\t(uuid "{_uid()}")',
-        _property("Reference", reference, float(x), float(y) - 15.24),
-        _property("Value", value, float(x), float(y) + 15.24),
+        _property("Reference", reference, float(x), _snap(float(y) - half_h - 2.54)),
+        _property("Value", value, float(x), _snap(float(y) + half_h + 2.54)),
         _property("Footprint", footprint, float(x), float(y), True),
         _property("Datasheet", str(component.get("datasheet", "")), float(x), float(y), True),
         _property("Description", str(component.get("description", "")), float(x), float(y), True),
     ]
-    for pin in component["pins"]:
+    for pin in pins:
         number = str(pin["number"])
         lines.extend([f'\t\t(pin "{_esc(number)}"', f'\t\t\t(uuid "{pin_uuids[number]}")', "\t\t)"])
     lines.extend(
@@ -147,10 +184,11 @@ def _instance(
     return "\n".join(lines)
 
 
-def _label(name: str, x: float, y: float) -> str:
+def _label(name: str, x: float, y: float, angle: int = 0) -> str:
+    """Format a schematic net `(label ...)` block oriented outward from the wire stub."""
     return (
         f'\t(label "{_esc(name)}"\n'
-        f"\t\t(at {_fmt(x)} {_fmt(y)} 0)\n"
+        f"\t\t(at {_fmt(x)} {_fmt(y)} {angle})\n"
         "\t\t(fields_autoplaced yes)\n"
         "\t\t(effects\n"
         "\t\t\t(font\n"
@@ -160,6 +198,31 @@ def _label(name: str, x: float, y: float) -> str:
         f'\t\t(uuid "{_uid()}")\n'
         "\t)"
     )
+
+
+def _compute_pin_sheet_endpoints(
+    components: list[dict[str, Any]],
+    comp_xy: dict[str, tuple[float, float]],
+) -> dict[tuple[str, str], tuple[float, float, float, int]]:
+    """Compute exact sheet `(pin_x, pin_y, stub_end_x, label_angle)` accounting for KiCad's inverted sheet Y-axis."""
+    endpoints: dict[tuple[str, str], tuple[float, float, float, int]] = {}
+    for component in components:
+        ref = str(component["reference"])
+        x, y = comp_xy[ref]
+        pins = component["pins"]
+        left = [pin for index, pin in enumerate(pins) if index % 2 == 0]
+        right = [pin for index, pin in enumerate(pins) if index % 2 == 1]
+        for index, pin in enumerate(left):
+            sym_y = (len(left) - 1 - index) * 2.54
+            px = round(float(x) - 12.7, 4)
+            py = round(float(y) - sym_y, 4)
+            endpoints[(ref, str(pin["number"]))] = (px, py, round(px - 5.08, 4), 180)
+        for index, pin in enumerate(right):
+            sym_y = (len(right) - 1 - index) * 2.54
+            px = round(float(x) + 12.7, 4)
+            py = round(float(y) - sym_y, 4)
+            endpoints[(ref, str(pin["number"]))] = (px, py, round(px + 5.08, 4), 0)
+    return endpoints
 
 
 def _remove_schematic_symbols_by_ref(sch_text: str, remove_refs: set[str]) -> tuple[str, list[str]]:
@@ -220,7 +283,7 @@ def create_schematic(
     append: bool = False,
     remove_references: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Create a KiCad 10 schematic or incrementally append/remove symbols and nets in an existing `.kicad_sch`."""
+    """Create a KiCad 10 schematic (with `A3` paper for large designs) or incrementally append/remove symbols."""
     if not project_name.strip():
         raise ValueError("project_name must be non-empty.")
     if not components and not (append and remove_references):
@@ -248,6 +311,20 @@ def create_schematic(
         )
         pin_uuids[reference] = {number: _uid() for number in numbers}
 
+    destination = Path(output_path).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    start_y = 38.1
+    if append and destination.is_file():
+        existing_tmp = destination.read_text(encoding="utf-8")
+        ys_found = [float(m.group(1)) for m in re.finditer(r"\n\t\t\(at\s+[-\d.]+\s+([-\d.]+)\s+0\)", existing_tmp)]
+        if ys_found:
+            start_y = _snap(max(ys_found) + 30.48)
+
+    comp_xy = _auto_place_components(components, start_y=start_y)
+    endpoints = _compute_pin_sheet_endpoints(components, comp_xy)
+
+    paper = "A3" if len(components) > 12 else "A4"
     project_uuid = _uid()
     lines = [
         "(kicad_sch",
@@ -255,7 +332,7 @@ def create_schematic(
         '\t(generator "eeschema")',
         '\t(generator_version "10.0")',
         f'\t(uuid "{project_uuid}")',
-        '\t(paper "A4")',
+        f'\t(paper "{paper}")',
         "\t(lib_symbols",
         *definitions.values(),
         "\t)",
@@ -265,50 +342,39 @@ def create_schematic(
             [
                 f'\t(text "{_esc(title)}"',
                 "\t\t(exclude_from_sim no)",
-                "\t\t(at 50 20 0)",
+                "\t\t(at 25.4 15.24 0)",
                 "\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 2.54 2.54)\n\t\t\t)\n\t\t)",
                 f'\t\t(uuid "{_uid()}")',
                 "\t)",
             ]
         )
     lines.extend(
-        _instance(project_uuid, project_name, component, lib_ids[str(component["reference"])], pin_uuids[str(component["reference"])])
+        _instance(
+            project_uuid,
+            project_name,
+            component,
+            lib_ids[str(component["reference"])],
+            pin_uuids[str(component["reference"])],
+            comp_xy[str(component["reference"])],
+        )
         for component in components
     )
-
-    positions: dict[tuple[str, str], tuple[float, float]] = {}
-    for component in components:
-        x, y = component.get("at", [50, 50])
-        pins = component["pins"]
-        left = [pin for index, pin in enumerate(pins) if index % 2 == 0]
-        right = [pin for index, pin in enumerate(pins) if index % 2 == 1]
-        for index, pin in enumerate(left):
-            positions[(str(component["reference"]), str(pin["number"]))] = (
-                float(x) - 12.7,
-                float(y) + (len(left) - 1 - index) * 2.54,
-            )
-        for index, pin in enumerate(right):
-            positions[(str(component["reference"]), str(pin["number"]))] = (
-                float(x) + 12.7,
-                float(y) + (len(right) - 1 - index) * 2.54,
-            )
 
     for net in nets:
         name = str(net["name"])
         for connection in net.get("connections", []):
             key = (str(connection["reference"]), str(connection["pad"]))
-            if key not in positions:
+            if key not in endpoints:
                 raise ValueError(f"Net {name!r} references unknown pin {key[0]}:{key[1]}.")
-            x, y = positions[key]
+            px, py, sx_end, lbl_ang = endpoints[key]
             lines.append(
-                f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(x)} {_fmt(y)}) (xy {_fmt(x + 5.08)} {_fmt(y)})\n'
+                f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(py)})\n'
                 '\t\t)\n\t\t(stroke (width 0) (type default))\n'
                 f'\t\t(uuid "{_uid()}")\n\t)'
             )
-            lines.append(_label(name, x + 5.08, y))
+            lines.append(_label(name, sx_end, py, angle=lbl_ang))
     lines.extend(["\t(sheet_instances", '\t\t(path "/"', '\t\t\t(page "1")', "\t\t)", "\t)", "\t(embedded_fonts no)", ")"])
-    destination = Path(output_path).expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
+
     if append and destination.is_file():
         existing = destination.read_text(encoding="utf-8")
         m_root_uid = re.search(r'^\s*\(uuid\s+"([^"]+)"\)', existing, re.MULTILINE)
@@ -317,7 +383,7 @@ def create_schematic(
         new_defs = [
             defn
             for lib_id, defn in definitions.items()
-            if f'(symbol\n\t\t\t(lib_id "{lib_id}")' not in existing and f'(symbol "{lib_id}"' not in existing
+            if f'(symbol "{lib_id}"' not in existing
         ]
         new_insts = [
             _instance(
@@ -326,6 +392,7 @@ def create_schematic(
                 component,
                 lib_ids[str(component["reference"])],
                 pin_uuids[str(component["reference"])],
+                comp_xy[str(component["reference"])],
             )
             for component in components
         ]
@@ -334,15 +401,15 @@ def create_schematic(
             name = str(net["name"])
             for connection in net.get("connections", []):
                 key = (str(connection["reference"]), str(connection["pad"]))
-                if key not in positions:
+                if key not in endpoints:
                     continue
-                px, py = positions[key]
+                px, py, sx_end, lbl_ang = endpoints[key]
                 new_wires.append(
-                    f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(px + 5.08)} {_fmt(py)})\n'
+                    f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(py)})\n'
                     '\t\t)\n\t\t(stroke (width 0) (type default))\n'
                     f'\t\t(uuid "{_uid()}")\n\t)'
                 )
-                new_wires.append(_label(name, px + 5.08, py))
+                new_wires.append(_label(name, sx_end, py, angle=lbl_ang))
 
         updated = existing
         removed_refs: list[str] = []
@@ -351,9 +418,19 @@ def create_schematic(
                 updated, {str(r).strip() for r in remove_references if str(r).strip()}
             )
         if new_defs:
-            lib_close = re.search(r"\n\t\)\s*\n\t\((?:symbol|wire|label|sheet_instances)\b", updated)
-            if lib_close:
-                updated = updated[: lib_close.start()] + "\n" + "\n".join(new_defs) + updated[lib_close.start() :]
+            lib_sym_empty = re.search(r"\t\(lib_symbols\s*\)", updated)
+            if lib_sym_empty:
+                updated = (
+                    updated[: lib_sym_empty.start()]
+                    + "\t(lib_symbols\n"
+                    + "\n".join(new_defs)
+                    + "\n\t)"
+                    + updated[lib_sym_empty.end() :]
+                )
+            else:
+                lib_close = re.search(r"\n\t\)\s*\n\t\((?:text|symbol|wire|label|sheet_instances)\b", updated)
+                if lib_close:
+                    updated = updated[: lib_close.start()] + "\n" + "\n".join(new_defs) + updated[lib_close.start() :]
         insert_pos = updated.rfind("\t(sheet_instances")
         if insert_pos == -1:
             insert_pos = updated.rfind(")")

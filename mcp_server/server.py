@@ -115,13 +115,14 @@ def project(
     width_mm: float = 100.0,
     height_mm: float = 80.0,
     board_thickness_mm: float = 1.6,
+    layers: int = 2,
     overwrite: bool = False,
     source: str = "",
     decision_action: str = "check",
     decisions: dict[str, Any] | None = None,
     bom_or_pcb_path: str | None = None,
 ) -> Any:
-    """Manage KiCad project lifecycle: `create` project files, `parse_bom` spec, or `decisions` (`check`/`load`/`save`)."""
+    """Manage KiCad project lifecycle: `create` (`layers=2|4`), `parse_bom` spec, or `decisions` (`check`/`load`/`save`)."""
     act = action.strip().lower()
     if act == "create":
         return project_generator.create_kicad_project(
@@ -130,6 +131,7 @@ def project(
             width_mm=width_mm,
             height_mm=height_mm,
             board_thickness_mm=board_thickness_mm,
+            layers=layers,
             overwrite=overwrite,
         )
     if act in ("parse_bom", "parse"):
@@ -232,6 +234,7 @@ def pcb_layout(
     action: str = "read",
     pcb_path: str = "",
     compact: bool = True,
+    fp_paths: list[str] | None = None,
     footprints: list[dict[str, Any]] | None = None,
     board_outline: dict[str, Any] | None = None,
     footprint_placements: dict[str, dict[str, Any]] | None = None,
@@ -244,8 +247,10 @@ def pcb_layout(
     graphics: list[dict[str, Any]] | None = None,
     output_path: str | None = None,
 ) -> dict[str, Any]:
-    """CRUD for `.kicad_pcb` layout (`read`, `add`, `update`, `remove`). Keys: `board_outline` (`{x,y,width,height,corner_radius_mm}` or `x_mm/width_mm/height_mm`), `footprint_placements` (`{REF: {x,y,rotation,layer,flip,ref_at,hide_value}}` or `x_mm/y_mm/rotation_deg`), `zones` (`[{net,layer,x,y,width,height}]` or `min_x/max_x` or auto bbox), `graphics` (`[{type:'text'|'rect'|'line', ...}]`)."""
+    """CRUD for `.kicad_pcb` layout (`read`, `footprint_info`, `add`, `update`, `remove`). Supports `anchor='center'|'origin'`, `board_outline`, `footprint_placements`, `zones`, `clean_silkscreen` (global neighbor-aware), and `graphics`."""
     act = action.strip().lower()
+    if act in ("footprint_info", "inspect_footprints", "footprints_info"):
+        return pcb_inspector.inspect_footprint_files(fp_paths=fp_paths or [])
     if act in ("read", "inspect", "get"):
         return pcb_inspector.inspect_pcb_layout(pcb_path=pcb_path, compact=compact)
     if act == "add":
@@ -268,7 +273,7 @@ def pcb_layout(
             remove_footprints=remove_footprints,
             clear_graphics_layers=clear_graphics_layers,
         )
-    return {"status": "error", "error": f"Unsupported pcb_layout action '{action}'. Use: read, add, update, remove."}
+    return {"status": "error", "error": f"Unsupported pcb_layout action '{action}'. Use: read, footprint_info, add, update, remove."}
 
 
 @mcp.tool()
@@ -285,9 +290,10 @@ def pcb_nets(
     preset: str = "standard_2layer",
     classes: list[dict[str, Any]] | None = None,
     patterns: list[dict[str, str]] | None = None,
+    custom_rules: list[dict[str, Any]] | None = None,
     min_track_width_mm: float = 0.2,
 ) -> dict[str, Any]:
-    """Manage PCB nets & netclasses: `create_manifest`, `declare`, `assign` (auto-UUID), `apply`, or `set_netclasses` (`standard_2layer`|`dense_smd`|`high_current`)."""
+    """Manage PCB nets & netclasses: `create_manifest`, `declare`, `assign`, `apply`, or `set_netclasses` (`standard_2layer`|`dense_smd`|`high_current`|`jlcpcb_4layer` + optional `.kicad_dru` `custom_rules`)."""
     act = action.strip().lower()
     if act in ("set_netclasses", "netclasses"):
         return electrical_editor.set_netclasses(
@@ -296,6 +302,7 @@ def pcb_nets(
             classes=classes,
             patterns=patterns,
             min_track_width_mm=min_track_width_mm,
+            custom_rules=custom_rules,
         )
     if act in ("create_manifest", "create_netlist"):
         return electrical_editor.create_netlist_from_bom(
@@ -323,7 +330,7 @@ def pcb_nets(
             output_path=output_path,
             gnd_zone=gnd_zone,
         )
-    return {"status": "error", "error": f"Unsupported pcb_nets action '{action}'. Use: create_manifest, declare, assign, apply."}
+    return {"status": "error", "error": f"Unsupported pcb_nets action '{action}'. Use: create_manifest, declare, assign, apply, set_netclasses."}
 
 
 @mcp.tool()
@@ -344,6 +351,7 @@ def pcb_traces(
     allow_vias: bool = True,
     via_size_mm: float = 0.6,
     via_drill_mm: float = 0.3,
+    stub_length_mm: float = 1.0,
     net_widths: dict[str, float] | None = None,
     auto_neckdown: bool = True,
     min_width_mm: float = 0.2,
@@ -354,7 +362,7 @@ def pcb_traces(
     cleanup_with_astar: bool = False,
     force_when_locked: bool = False,
 ) -> dict[str, Any]:
-    """Manage copper routing: `edit` (segments/vias/buses/clear), `widen` (update_widths with adaptive neckdown), `autoroute` (Freerouting DSN rules + A* fallback), or `refill_zones`."""
+    """Manage copper routing: `edit` (segments/vias/buses/clear), `fanout` (4-layer SMD plane escape stubs+vias), `widen` (clearance-safe trunk widening), `autoroute` (pure-Python Specctra Freerouting + A* fallback), or `refill_zones`."""
     act = action.strip().lower()
     if act in ("edit", "add", "clear", "buses"):
         return pcb_editor.edit_pcb_traces(
@@ -367,6 +375,17 @@ def pcb_traces(
             buses=buses,
             clear_all=clear_all or (act == "clear" and not clear_nets and not clear_bbox),
         )
+    if act in ("fanout", "fanout_vias"):
+        return pcb_editor.fanout_power_vias(
+            pcb_path=pcb_path,
+            nets=nets,
+            stub_length_mm=stub_length_mm,
+            trace_width_mm=trace_width_mm,
+            via_size_mm=via_size_mm,
+            via_drill_mm=via_drill_mm,
+            clearance_mm=clearance_mm,
+            output_path=output_path,
+        )
     if act in ("widen", "widen_nets", "update_widths"):
         return pcb_editor.update_trace_widths(
             pcb_path=pcb_path,
@@ -374,6 +393,7 @@ def pcb_traces(
             min_width_mm=min_width_mm,
             adaptive_neckdown=auto_neckdown,
             neckdown_radius_mm=neckdown_radius_mm,
+            clearance_mm=clearance_mm,
             output_path=output_path,
         )
     if act == "autoroute":
@@ -401,7 +421,7 @@ def pcb_traces(
             output_path=output_path,
             force_when_locked=force_when_locked,
         )
-    return {"status": "error", "error": f"Unsupported pcb_traces action '{action}'. Use: edit, widen, autoroute, refill_zones."}
+    return {"status": "error", "error": f"Unsupported pcb_traces action '{action}'. Use: edit, fanout, widen, autoroute, refill_zones."}
 
 
 @mcp.tool()
@@ -421,8 +441,10 @@ def pcb_audit(
     standoff_height_mm: float = 10.0,
     mezzanine_modules: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run PCB inspections: `unrouted` pads, IPC-2221 `traces`, `mechanical` fit (+ edge interface orientation), or `all`."""
+    """Run PCB inspections: `ratsnest` (pre-routing HPWL & crossings), `unrouted` pads, IPC-2221 `traces`, `mechanical` fit (+ edge interface orientation), or `all`."""
     kind = check.strip().lower()
+    if kind == "ratsnest":
+        return pcb_inspector.analyze_ratsnest(pcb_path=pcb_path)
     if kind == "unrouted":
         return pcb_inspector.find_unrouted_pads(
             pcb_path=pcb_path,
@@ -448,6 +470,7 @@ def pcb_audit(
             mezzanine_modules=mezzanine_modules,
         )
     if kind == "all":
+        ratsnest = pcb_inspector.analyze_ratsnest(pcb_path=pcb_path)
         unrouted = pcb_inspector.find_unrouted_pads(
             pcb_path=pcb_path,
             net_filter=net_filter,
@@ -472,11 +495,12 @@ def pcb_audit(
         return {
             "status": "ok",
             "passed": bool(unrouted.get("passed") and traces.get("passed") and mech.get("passed")),
+            "ratsnest": ratsnest,
             "unrouted_pads": unrouted,
             "traces": traces,
             "mechanical_fit": mech,
         }
-    return {"status": "error", "error": f"Unsupported pcb_audit check '{check}'. Use: all, unrouted, traces, mechanical."}
+    return {"status": "error", "error": f"Unsupported pcb_audit check '{check}'. Use: all, ratsnest, unrouted, traces, mechanical."}
 
 
 @mcp.tool()

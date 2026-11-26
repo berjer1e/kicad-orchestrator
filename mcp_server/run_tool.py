@@ -55,15 +55,19 @@ if server is not None:
             remove_references=kw.get("remove_references"),
         ),
         "inspect_pcb_layout": lambda **kw: server.pcb_layout(action="read", **kw),
+        "inspect_footprint_files": lambda **kw: server.pcb_layout(action="footprint_info", **kw),
         "add_footprints_to_pcb": lambda **kw: server.pcb_layout(action="add", **kw),
         "edit_pcb_layout": lambda **kw: server.pcb_layout(action="update", **kw),
         "create_netlist_from_bom": lambda **kw: server.pcb_nets(action="create_manifest", **kw),
         "add_nets_to_pcb": lambda **kw: server.pcb_nets(action="declare", **kw),
         "assign_pad_nets": lambda **kw: server.pcb_nets(action="assign", **kw),
         "apply_netlist_to_pcb": lambda **kw: server.pcb_nets(action="apply", **kw),
+        "set_netclasses": lambda **kw: server.pcb_nets(action="set_netclasses", **kw),
         "edit_pcb_traces": lambda **kw: server.pcb_traces(action="edit", **kw),
+        "fanout_power_vias": lambda **kw: server.pcb_traces(action="fanout", **kw),
         "autoroute_pcb_nets": lambda **kw: server.pcb_traces(action="autoroute", **kw),
         "refill_pcb_zones": lambda **kw: server.pcb_traces(action="refill_zones", **kw),
+        "analyze_ratsnest": lambda **kw: server.pcb_audit(check="ratsnest", **kw),
         "find_unrouted_pads": lambda **kw: server.pcb_audit(check="unrouted", **kw),
         "analyze_pcb_traces": lambda **kw: server.pcb_audit(check="traces", **kw),
         "check_mechanical_fit": lambda **kw: server.pcb_audit(check="mechanical", **kw),
@@ -110,6 +114,7 @@ def save_state_summary(pcb_path: str, output_json: str) -> dict[str, Any]:
 
     layout = server.pcb_layout(action="read", pcb_path=str(resolved_pcb), compact=True)
     audit = server.pcb_audit(pcb_path=str(resolved_pcb), check="all")
+    ratsnest = audit.get("ratsnest", {})
     unrouted = audit["unrouted_pads"]
     traces = audit["traces"]
     fit = audit["mechanical_fit"]
@@ -117,6 +122,7 @@ def save_state_summary(pcb_path: str, output_json: str) -> dict[str, Any]:
     payload = {
         "pcb_path": str(resolved_pcb),
         "inspect_pcb_layout": layout,
+        "analyze_ratsnest": ratsnest,
         "find_unrouted_pads": unrouted,
         "analyze_pcb_traces": traces,
         "check_mechanical_fit": fit,

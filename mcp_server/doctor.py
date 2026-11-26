@@ -60,8 +60,8 @@ def diagnose() -> dict[str, Any]:
     checks.append(_check("agent_contract", (ROOT / "AGENTS.md").is_file(), "present"))
     import pcb_editor
 
-    java_bin, jar_path, kicad_py, fr_reason = pcb_editor._discover_freerouting_env()
-    freerouting_ready = bool(java_bin and jar_path and kicad_py)
+    java_bin, jar_path, fr_reason = pcb_editor._discover_freerouting_env()
+    freerouting_ready = bool(java_bin and jar_path)
     core_ok = all(item["ok"] for item in checks if item["name"] != "kicad_cli")
     return {
         "status": "ok" if (core_ok and kicad_cli_ok) else ("degraded_no_kicad_cli" if core_ok else "blocked"),

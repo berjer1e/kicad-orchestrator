@@ -19,13 +19,13 @@ Coordinate KiCad 10 hardware design from specification or existing project to ve
    - Schematic/netlist setup -> PCB placement/routing -> verification/export are strictly sequential stages on the same `.kicad_pcb` file; parallel workers cannot edit one PCB concurrently and waste quota waiting on locks. Always execute sequentially in a single agent context via `run_electrical_pipeline` / `run_tool.py`.
 
 1. **10 Unified CRUD/Workflow Tools (`kicad-orchestrator_kicad_mcp` or `run_tool.py`):**
-   - `project(action="create"|"parse_bom"|"decisions", ...)`
+   - `project(action="create"|"parse_bom"|"decisions", layers=2|4, ...)`
    - `module(action="list"|"generate", ...)`
-   - `schematic(action="create"|"append"|"remove", ...)`
-   - `pcb_layout(action="read"|"add"|"update"|"remove", ...)`
-   - `pcb_nets(action="create_manifest"|"declare"|"assign"|"apply", ...)`
-   - `pcb_traces(action="edit"|"autoroute"|"refill_zones", ...)`
-   - `pcb_audit(check="all"|"unrouted"|"traces"|"mechanical", ...)`
+   - `schematic(action="create"|"append"|"remove", ...)` (auto-tiles on `2.54 mm` grid when `"at"` is omitted)
+   - `pcb_layout(action="read"|"footprint_info"|"add"|"update"|"remove", ...)` (`footprint_info` exposes `.kicad_mod` bbox, `center_offset`, and `"PCB edge"` vector before placement; `anchor="center"` places by true courtyard/body center)
+   - `pcb_nets(action="create_manifest"|"declare"|"assign"|"apply"|"set_netclasses", preset="standard_2layer"|"dense_smd"|"high_current"|"jlcpcb_4layer", custom_rules=[...], ...)`
+   - `pcb_traces(action="edit"|"fanout"|"widen"|"autoroute"|"refill_zones", ...)` (pure-Python Specctra `.dsn`/`.ses` Freerouting bridge with zero `pcbnew` dependency, automatic header pad-entry capping, and post-SES clearance-safe trunk widening)
+   - `pcb_audit(check="all"|"ratsnest"|"unrouted"|"traces"|"mechanical", ...)` (`ratsnest` measures pre-routing HPWL and airwire crossings)
    - `run_electrical_pipeline(...)`
    - `run_validations(target_path, validation_type="drc"|"erc"|"footprint"|"symbol"|"locks"|"version", compact=True, errors_only=False, ...)`
    - `export_project(target_path, output_path, export_type="gerbers"|"drill"|"step"|"sch_pdf"|"pcb_svg"|"3d", ...)`
@@ -68,8 +68,9 @@ Coordinate KiCad 10 hardware design from specification or existing project to ve
 - Enforce silkscreen readability (`height >= 1.0 mm`, `thickness >= 0.15 mm`), zero pad overlap, functional designators, and connector polarity/pin labels within `8.0 mm`.
 
 ### Step 4: Layout, Power & Mezzanine Routing (`kicad-tracer`)
-- Instruct `kicad-tracer` to read `<project_dir>/output/state_summary.json` first and route/fix via `edit_pcb_layout`, `edit_pcb_traces`, and `autoroute_pcb_nets` (`router="auto"` uses `freerouting.jar` when present and falls back to built-in Python A* with `net_widths`, `clearance_mm`, and `auto_neckdown`).
-- **Strictly forbidden:** never write ad-hoc custom Python autorouters (`python -` or `scratch/*.py` routing scripts) — always use `autoroute_pcb_nets` or `edit_pcb_traces` with `--args-file`.
+- **Pre-Placement Geometry & Ratsnest Gate:** Before placing footprints, call `pcb_layout(action="footprint_info", fp_paths=[...])` to inspect exact dimensions, Pin-1 vs center offset (`center_offset`), and `"PCB edge"` orientation; place parts with `anchor="center"`, then run `pcb_audit(check="ratsnest")` + `pcb_audit(check="mechanical")` to eliminate collisions, sideways edge connectors (`facing_sideways`), and excessive airwire crossings **before** invoking any autorouter.
+- Instruct `kicad-tracer` to configure netclasses (`pcb_nets(action="set_netclasses", preset="standard_2layer"|"jlcpcb_4layer", custom_rules=[...])`), optionally run `pcb_traces(action="fanout")` on 4-layer boards (`In1.Cu` GND / `In2.Cu` Power), and route via `pcb_traces(action="autoroute", router="auto")` (pure-Python Specctra `.dsn`/`.ses` + `freerouting.jar`, with automatic `2.54 mm` header entry capping and clearance-safe trunk widening).
+- **Strictly forbidden:** never write ad-hoc custom Python autorouters (`python -` or `scratch/*.py` routing scripts) — always use `pcb_traces` with `--args-file`, and run `pcb_layout(action="update", clean_silkscreen=True)` for neighbor-aware global silkscreen placement.
 - Verify IPC-2221 trunk widths with pad-entry neck-down (`<= 3.0 mm`), `ΔU = I·R <= 0.1 V`, explicit copper `GND` tracks on all critical components (`C*`, `R*`, `Y*`, `U*` — never zone-only!), crystal length `<= 15 mm`, `100 nF` decoupling `<= 8 mm`, connector mating clearance `>= 2.0 mm`, and mezzanine Z-height + rigid header alignment.
 - Refresh `<project_dir>/output/state_summary.json` after PCB edits.
 

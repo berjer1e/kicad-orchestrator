@@ -21,8 +21,8 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
             {"name": "Signal", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.6, "via_drill": 0.3},
             {"name": "Bus", "track_width": 0.30, "clearance": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
             {"name": "Clock", "track_width": 0.25, "clearance": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
-            {"name": "Power", "track_width": 0.80, "clearance": 0.25, "via_diameter": 0.8, "via_drill": 0.4},
-            {"name": "Power_High", "track_width": 1.50, "clearance": 0.30, "via_diameter": 1.0, "via_drill": 0.5},
+            {"name": "Power", "track_width": 0.50, "clearance": 0.20, "via_diameter": 0.8, "via_drill": 0.4},
+            {"name": "Power_High", "track_width": 1.20, "clearance": 0.25, "via_diameter": 1.0, "via_drill": 0.5},
         ],
         "patterns": [
             {"pattern": "*VBAT*", "netclass": "Power_High"},
@@ -69,6 +69,17 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
         ],
         "patterns": [],
     },
+}
+NETCLASS_PRESETS["jlcpcb_4layer"] = {
+    "classes": [
+        {"name": "Default", "track_width": 0.20, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Signal", "track_width": 0.18, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Bus", "track_width": 0.20, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Clock", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Power", "track_width": 0.40, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Power_High", "track_width": 0.80, "clearance": 0.25, "via_diameter": 0.80, "via_drill": 0.40},
+    ],
+    "patterns": list(NETCLASS_PRESETS["standard_2layer"]["patterns"]),
 }
 NETCLASS_PRESETS["dense_smd"]["patterns"] = list(NETCLASS_PRESETS["standard_2layer"]["patterns"])
 NETCLASS_PRESETS["high_current"]["patterns"] = list(NETCLASS_PRESETS["standard_2layer"]["patterns"])
@@ -357,8 +368,9 @@ def set_netclasses(
     classes: list[dict[str, Any]] | None = None,
     patterns: list[dict[str, str]] | None = None,
     min_track_width_mm: float = 0.2,
+    custom_rules: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Write KiCad 10 `net_settings.classes`, `netclass_patterns`, and `min_track_width` into `<stem>.kicad_pro`."""
+    """Write KiCad 10 `net_settings.classes`, `netclass_patterns`, `min_track_width` in `.kicad_pro` and optional `.kicad_dru`."""
     pcb = Path(pcb_path).expanduser().resolve()
     pro_path = pcb.with_suffix(".kicad_pro")
     data: dict[str, Any] = {}
@@ -405,21 +417,66 @@ def set_netclasses(
 
     pro_path.parent.mkdir(parents=True, exist_ok=True)
     pro_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    dru_path: str | None = None
+    if custom_rules:
+        dru_file = pcb.with_suffix(".kicad_dru")
+        dru_lines = ["(version 1)"]
+
+        def _fmt_mm(val: Any) -> str:
+            """Format a numeric or `'0.5mm'` string value as `<num>mm`."""
+            s = str(val).strip()
+            if s.endswith("mm"):
+                return s
+            return f"{float(s):g}mm"
+
+        for r_idx, rspec in enumerate(custom_rules):
+            rname = str(rspec.get("name", f"Rule_{r_idx + 1}")).replace('"', "'")
+            cond = str(rspec.get("condition", "")).replace('"', "'")
+            rblock = [f'(rule "{rname}"']
+            if rspec.get("layer"):
+                rblock.append(f'  (layer "{rspec["layer"]}")')
+            if cond:
+                rblock.append(f'  (condition "{cond}")')
+            nested = rspec.get("constraints")
+            if isinstance(nested, dict) and nested:
+                for ck, cv in nested.items():
+                    if isinstance(cv, dict):
+                        parts = [f"  (constraint {ck}"]
+                        for k2 in ("min", "opt", "max"):
+                            if k2 in cv:
+                                parts.append(f"({k2} {_fmt_mm(cv[k2])})")
+                        rblock.append(" ".join(parts) + ")")
+                    else:
+                        rblock.append(f"  (constraint {ck} (min {_fmt_mm(cv)}))")
+            else:
+                ctype = str(rspec.get("constraint", "clearance")).strip()
+                c_parts = [f"  (constraint {ctype}"]
+                for k2 in ("min", "opt", "max"):
+                    if k2 in rspec:
+                        c_parts.append(f"({k2} {_fmt_mm(rspec[k2])})")
+                rblock.append(" ".join(c_parts) + ")")
+            rblock.append(")")
+            dru_lines.append("\n".join(rblock))
+        dru_file.write_text("\n\n".join(dru_lines) + "\n", encoding="utf-8")
+        dru_path = str(dru_file)
+
     return {
         "status": "ok",
         "preset": preset_key,
         "pro_path": str(pro_path),
+        "dru_path": dru_path,
         "class_count": len(net_settings["classes"]),
         "pattern_count": len(merged_patterns),
         "min_track_width_mm": rules_cfg["min_track_width"],
     }
 
 
-def resolve_net_widths_from_pro(
+def resolve_netclasses_from_pro(
     pcb_path: str,
     net_names: list[str] | set[str],
-) -> dict[str, float]:
-    """Resolve per-net track widths from `<stem>.kicad_pro` classes, assignments, and glob patterns."""
+) -> dict[str, dict[str, float]]:
+    """Resolve per-net full class rules (`track_width`, `clearance`, `via_diameter`, `via_drill`) from `<stem>.kicad_pro`."""
     pro_path = Path(pcb_path).expanduser().resolve().with_suffix(".kicad_pro")
     if not pro_path.is_file():
         return {}
@@ -429,15 +486,20 @@ def resolve_net_widths_from_pro(
         return {}
 
     net_settings = data.get("net_settings") or {}
-    class_widths: dict[str, float] = {}
+    class_map: dict[str, dict[str, float]] = {}
     for cls in net_settings.get("classes") or []:
-        if isinstance(cls, dict) and cls.get("name") and cls.get("track_width") is not None:
-            class_widths[str(cls["name"])] = float(cls["track_width"])
+        if isinstance(cls, dict) and cls.get("name"):
+            class_map[str(cls["name"])] = {
+                "track_width": float(cls.get("track_width", 0.25)),
+                "clearance": float(cls.get("clearance", 0.20)),
+                "via_diameter": float(cls.get("via_diameter", 0.6)),
+                "via_drill": float(cls.get("via_drill", 0.3)),
+            }
 
     assignments = net_settings.get("netclass_assignments") or {}
     patterns = net_settings.get("netclass_patterns") or []
 
-    resolved: dict[str, float] = {}
+    resolved: dict[str, dict[str, float]] = {}
     for raw_net in net_names:
         net = str(raw_net).strip()
         if not net:
@@ -451,6 +513,14 @@ def resolve_net_widths_from_pro(
                 if pat and (fnmatch.fnmatchcase(net, pat) or fnmatch.fnmatch(net.upper(), pat.upper())):
                     cls_name = str(pat_entry.get("netclass", ""))
                     break
-        if cls_name and cls_name in class_widths:
-            resolved[net] = class_widths[cls_name]
+        if cls_name and cls_name in class_map:
+            resolved[net] = dict(class_map[cls_name])
     return resolved
+
+
+def resolve_net_widths_from_pro(
+    pcb_path: str,
+    net_names: list[str] | set[str],
+) -> dict[str, float]:
+    """Resolve per-net track widths from `<stem>.kicad_pro` classes, assignments, and glob patterns."""
+    return {net: info["track_width"] for net, info in resolve_netclasses_from_pro(pcb_path, net_names).items()}

@@ -2120,14 +2120,45 @@ def check_mechanical_fit(
             pads_by_ref[pad["reference"]].append(pad)
 
         edge_iface_pattern = re.compile(
-            r"(?:rj11|rj45|usb|dc-?005|barrel|wh148|potentiometer|pot_|kcd|audio|hdmi|microsd|sd_card)",
+            r"(?:rj11|rj45|rj9|usb|dc-?005|barrel|wh148|potentiometer|pot_|kcd|audio|jack|3\.5mm|trs|trrs|xlr|rca|spdif|toslink|toggle|mts|rocker|ec11|encoder|hdmi|microsd|sd_card)",
             re.IGNORECASE,
         )
+        passive_or_ic_ref = re.compile(r"^(?:C|R|L|FB|D|Q|U|Y|F|TP|H|MH)(?:_|\d)", re.IGNORECASE)
+        explicit_conn_lib = re.compile(
+            r"(?:connector|audio|jack|usb|potentiometer|button_switch|rotary_encoder)",
+            re.IGNORECASE,
+        )
+
+        fp_edge_marker_global: dict[str, tuple[float, float]] = {}
+        for fp_node in _child_nodes(tree, "footprint"):
+            fp_ref = ""
+            for pnode in _child_nodes(fp_node, "property"):
+                if len(pnode) >= 3 and str(pnode[1]) == "Reference":
+                    fp_ref = str(pnode[2])
+                    break
+            if not fp_ref:
+                continue
+            at_n = _first_child(fp_node, "at")
+            fx = _atom_float(at_n, 1)
+            fy = _atom_float(at_n, 2)
+            frot = _atom_float(at_n, 3)
+            for tnode in _child_nodes(fp_node, "fp_text"):
+                if len(tnode) >= 3 and re.search(r"pcb\s*edge|board\s*edge", str(tnode[2]), re.IGNORECASE):
+                    tat = _first_child(tnode, "at")
+                    if tat:
+                        gx, gy = _local_to_global(_atom_float(tat, 1), _atom_float(tat, 2), fx, fy, frot)
+                        fp_edge_marker_global[fp_ref] = (gx, gy)
+                        break
+
         for fp in footprints:
             ref = fp["reference"]
-            meta_blob = f"{ref} {fp['value']} {fp['library_link']}"
-            is_edge_iface = bool(edge_iface_pattern.search(meta_blob)) or bool(
-                re.match(r"^RV\d+", ref, re.IGNORECASE)
+            lib_val_blob = f"{fp['value']} {fp['library_link']}"
+            if passive_or_ic_ref.match(ref) and not explicit_conn_lib.search(fp["library_link"]):
+                continue
+            is_edge_iface = (
+                bool(edge_iface_pattern.search(lib_val_blob))
+                or bool(re.match(r"^(?:RV|VR|ENC)\d*", ref, re.IGNORECASE))
+                or (bool(re.match(r"^(?:J|P|CN|SW)", ref, re.IGNORECASE)) and bool(edge_iface_pattern.search(ref)))
             )
             if not is_edge_iface:
                 continue
@@ -2184,24 +2215,35 @@ def check_mechanical_fit(
                         blocking_parts.append(other["reference"])
 
             facing_inward = False
+            facing_sideways = False
             face_vec_norm: tuple[float, float] | None = None
+            alignment_dot: float | None = None
+            bx_mid = (box["min_x"] + box["max_x"]) * 0.5
+            by_mid = (box["min_y"] + box["max_y"]) * 0.5
             fp_pads = pads_by_ref.get(ref, [])
-            if fp_pads:
+
+            vx, vy = 0.0, 0.0
+            if ref in fp_edge_marker_global:
+                mx, my = fp_edge_marker_global[ref]
+                vx, vy = mx - bx_mid, my - by_mid
+            elif fp_pads:
                 px_avg = sum(p["x"] for p in fp_pads) / len(fp_pads)
                 py_avg = sum(p["y"] for p in fp_pads) / len(fp_pads)
-                bx_mid = (box["min_x"] + box["max_x"]) * 0.5
-                by_mid = (box["min_y"] + box["max_y"]) * 0.5
                 vx, vy = bx_mid - px_avg, by_mid - py_avg
-                vlen = math.hypot(vx, vy)
-                if vlen >= 0.5:
-                    nx, ny = vx / vlen, vy / vlen
-                    face_vec_norm = (round(nx, 3), round(ny, 3))
-                    dot = nx * outward_vec[0] + ny * outward_vec[1]
-                    if dot < -0.25:
-                        facing_inward = True
+
+            vlen = math.hypot(vx, vy)
+            if vlen >= 0.4:
+                nx, ny = vx / vlen, vy / vlen
+                face_vec_norm = (round(nx, 3), round(ny, 3))
+                dot = nx * outward_vec[0] + ny * outward_vec[1]
+                alignment_dot = round(dot, 3)
+                if dot < -0.25:
+                    facing_inward = True
+                elif dot < 0.70:
+                    facing_sideways = True
 
             too_far = dist_to_edge > 5.0
-            passed_item = (len(blocking_parts) == 0) and (not facing_inward) and (not too_far)
+            passed_item = (len(blocking_parts) == 0) and (not facing_inward) and (not facing_sideways) and (not too_far)
             edge_interface_audit.append(
                 {
                     "reference": ref,
@@ -2211,6 +2253,8 @@ def check_mechanical_fit(
                     "too_far_from_board_edge": too_far,
                     "edge_access_blocked_by": blocking_parts,
                     "facing_inward": facing_inward,
+                    "facing_sideways": facing_sideways,
+                    "alignment_dot": alignment_dot,
                     "face_vector": face_vec_norm,
                     "passed": passed_item,
                 }
@@ -2908,4 +2952,326 @@ def manage_design_decisions(
         "project_signature": current_sig,
         "resolved_decisions": resolved_decisions,
         "unresolved_questions": unresolved_questions,
+    }
+
+
+def _compute_local_footprint_geometry(raw_text: str) -> dict[str, Any]:
+    """Compute local bounding box, center offset, pin-1 position, min pad gap, and PCB-edge facing vector from a `(footprint ...)` block."""
+    tree = _parse_sexpr(raw_text)
+    if tree and tree[0] != "footprint":
+        fp_child = _first_child(tree, "footprint")
+        if fp_child is not None:
+            tree = fp_child
+    if not tree or tree[0] != "footprint":
+        raise ValueError("Input S-expression does not contain a (footprint ...) root node.")
+
+    fp_name = _atom_str(tree, 1, "")
+    pads: list[dict[str, Any]] = []
+    pad_pts: list[tuple[float, float]] = []
+    crtyd_pts: list[tuple[float, float]] = []
+    body_pts: list[tuple[float, float]] = []
+    edge_marker_pts: list[tuple[float, float]] = []
+
+    for node in tree[1:]:
+        if not isinstance(node, list) or not node:
+            continue
+        tag = str(node[0])
+        if tag == "pad" and len(node) >= 4:
+            pnum = _atom_str(node, 1, "")
+            ptype = _atom_str(node, 2, "smd")
+            at_n = _first_child(node, "at")
+            sz_n = _first_child(node, "size")
+            dr_n = _first_child(node, "drill")
+            px = _atom_float(at_n, 1, 0.0)
+            py = _atom_float(at_n, 2, 0.0)
+            prot = _atom_float(at_n, 3, 0.0) if (at_n and len(at_n) >= 4) else 0.0
+            sx = _atom_float(sz_n, 1, 1.0)
+            sy = _atom_float(sz_n, 2, 1.0)
+            if abs(prot % 180.0 - 90.0) < 1e-3:
+                sx, sy = sy, sx
+            drill_val = 0.0
+            if dr_n and len(dr_n) >= 2:
+                drill_val = _atom_float(dr_n, 2 if str(dr_n[1]) == "oval" else 1, 0.0)
+            pads.append(
+                {
+                    "number": pnum,
+                    "type": ptype,
+                    "x": px,
+                    "y": py,
+                    "size_x": sx,
+                    "size_y": sy,
+                    "drill": drill_val,
+                }
+            )
+            p_ext = [(px - sx * 0.5, py - sy * 0.5), (px + sx * 0.5, py + sy * 0.5)]
+            pad_pts.extend(p_ext)
+            body_pts.extend(p_ext)
+        elif tag in ("fp_line", "fp_rect", "fp_circle", "fp_poly"):
+            lyr = _atom_str(_first_child(node, "layer"), 1, "")
+            pts: list[tuple[float, float]] = []
+            if tag in ("fp_line", "fp_rect"):
+                st = _first_child(node, "start")
+                en = _first_child(node, "end")
+                if st and en:
+                    pts.extend([(_atom_float(st, 1), _atom_float(st, 2)), (_atom_float(en, 1), _atom_float(en, 2))])
+            elif tag == "fp_circle":
+                ce = _first_child(node, "center")
+                en = _first_child(node, "end")
+                if ce and en:
+                    cx0, cy0 = _atom_float(ce, 1), _atom_float(ce, 2)
+                    rad = math.hypot(_atom_float(en, 1) - cx0, _atom_float(en, 2) - cy0)
+                    pts.extend([(cx0 - rad, cy0 - rad), (cx0 + rad, cy0 + rad)])
+            elif tag == "fp_poly":
+                pts_n = _first_child(node, "pts")
+                if pts_n:
+                    for xy in _child_nodes(pts_n, "xy"):
+                        pts.append((_atom_float(xy, 1), _atom_float(xy, 2)))
+            if "CrtYd" in lyr or "Courtyard" in lyr:
+                crtyd_pts.extend(pts)
+            elif any(k in lyr for k in ("Fab", "SilkS", "Silkscreen")):
+                body_pts.extend(pts)
+        elif tag in ("fp_text", "property"):
+            txt_val = _atom_str(node, 2, "")
+            if "pcb edge" in txt_val.lower() or "board edge" in txt_val.lower():
+                at_n = _first_child(node, "at")
+                if at_n:
+                    edge_marker_pts.append((_atom_float(at_n, 1), _atom_float(at_n, 2)))
+
+    ref_pts = (crtyd_pts + pad_pts) if crtyd_pts else body_pts
+    if ref_pts:
+        min_x = round(min(p[0] for p in ref_pts), 4)
+        min_y = round(min(p[1] for p in ref_pts), 4)
+        max_x = round(max(p[0] for p in ref_pts), 4)
+        max_y = round(max(p[1] for p in ref_pts), 4)
+    else:
+        min_x = min_y = max_x = max_y = 0.0
+
+    cx = round((min_x + max_x) * 0.5, 4)
+    cy = round((min_y + max_y) * 0.5, 4)
+
+    pin1 = next((p for p in pads if str(p["number"]) in ("1", "A1", "1a")), pads[0] if pads else None)
+    pin1_at = [round(float(pin1["x"]), 4), round(float(pin1["y"]), 4)] if pin1 else [0.0, 0.0]
+
+    min_gap: float | None = None
+    for i in range(len(pads)):
+        p1 = pads[i]
+        for j in range(i + 1, len(pads)):
+            p2 = pads[j]
+            if p1["number"] and p1["number"] == p2["number"]:
+                continue
+            dx = abs(float(p1["x"]) - float(p2["x"])) - (float(p1["size_x"]) + float(p2["size_x"])) * 0.5
+            dy = abs(float(p1["y"]) - float(p2["y"])) - (float(p1["size_y"]) + float(p2["size_y"])) * 0.5
+            gap = max(dx, dy)
+            if gap > 0.01 and (min_gap is None or gap < min_gap):
+                min_gap = round(gap, 4)
+
+    pcb_edge_dir: dict[str, Any] | None = None
+    if edge_marker_pts:
+        mx = sum(p[0] for p in edge_marker_pts) / len(edge_marker_pts) - cx
+        my = sum(p[1] for p in edge_marker_pts) / len(edge_marker_pts) - cy
+        mag = math.hypot(mx, my)
+        if mag > 1e-3:
+            ux, uy = round(mx / mag, 4), round(my / mag, 4)
+            if abs(ux) >= abs(uy):
+                cardinal = "right (+X)" if ux > 0 else "left (-X)"
+            else:
+                cardinal = "bottom (+Y)" if uy > 0 else "top (-Y)"
+            pcb_edge_dir = {"vector": [ux, uy], "cardinal": cardinal}
+
+    return {
+        "footprint_name": fp_name,
+        "bbox_local": {
+            "min_x": min_x,
+            "min_y": min_y,
+            "max_x": max_x,
+            "max_y": max_y,
+            "width_mm": round(max_x - min_x, 4),
+            "height_mm": round(max_y - min_y, 4),
+            "source": "courtyard" if crtyd_pts else "body_and_pads",
+        },
+        "center_offset": [cx, cy],
+        "pin1_at": pin1_at,
+        "pad_count": len(pads),
+        "min_pad_gap_mm": min_gap,
+        "pcb_edge_direction": pcb_edge_dir,
+    }
+
+
+def inspect_footprint_files(fp_paths: list[str]) -> dict[str, Any]:
+    """Inspect standalone `.kicad_mod` files before PCB placement to expose dimensions, center offsets, and edge facing."""
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for raw_p in fp_paths or []:
+        p = Path(str(raw_p)).expanduser().resolve()
+        if not p.is_file():
+            errors.append(f"Footprint file not found: {p}")
+            continue
+        try:
+            geom = _compute_local_footprint_geometry(p.read_text(encoding="utf-8", errors="replace"))
+            lib_name = p.parent.stem if p.parent.suffix.lower() == ".pretty" else ""
+            fp_name = geom["footprint_name"]
+            qualified = f"{lib_name}:{fp_name}" if (lib_name and ":" not in fp_name) else fp_name
+            results.append(
+                {
+                    "fp_path": str(p),
+                    "library_name": lib_name,
+                    "footprint_name": fp_name,
+                    "qualified_name": qualified,
+                    **{k: v for k, v in geom.items() if k != "footprint_name"},
+                }
+            )
+        except Exception as exc:
+            errors.append(f"{p.name}: {exc}")
+
+    return {
+        "status": "ok" if not errors else ("partial" if results else "error"),
+        "count": len(results),
+        "footprints": results,
+        **({"errors": errors} if errors else {}),
+    }
+
+
+def _ccw_orient(ax: float, ay: float, bx: float, by: float, cx: float, cy: float) -> float:
+    """Return signed 2D cross-product orientation value for points `A`, `B`, `C`."""
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _airwires_properly_cross(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    bx1: float,
+    by1: float,
+    bx2: float,
+    by2: float,
+) -> bool:
+    """Return True when two finite 2D line segments strictly cross in their interiors."""
+    if max(ax1, ax2) <= min(bx1, bx2) or max(bx1, bx2) <= min(ax1, ax2):
+        return False
+    if max(ay1, ay2) <= min(by1, by2) or max(by1, by2) <= min(ay1, ay2):
+        return False
+    o1 = _ccw_orient(ax1, ay1, ax2, ay2, bx1, by1)
+    o2 = _ccw_orient(ax1, ay1, ax2, ay2, bx2, by2)
+    o3 = _ccw_orient(bx1, by1, bx2, by2, ax1, ay1)
+    o4 = _ccw_orient(bx1, by1, bx2, by2, ax2, ay2)
+    return (o1 * o2 < -1e-6) and (o3 * o4 < -1e-6)
+
+
+def analyze_ratsnest(pcb_path: str) -> dict[str, Any]:
+    """Evaluate pre-routing placement quality via Half-Perimeter Wirelength (HPWL), MST airwires, and airwire crossings."""
+    resolved, tree = _parse_pcb_file(pcb_path)
+    net_map = _extract_net_map(tree)
+    _, all_pads = _parse_footprints_and_pads(tree, net_map)
+
+    zone_nets: set[str] = set()
+    for znode in _child_nodes(tree, "zone"):
+        znet = _resolve_net_name(_first_child(znode, "net"), net_map, _first_child(znode, "net_name"))
+        if znet:
+            zone_nets.add(znet)
+
+    pads_by_net: dict[str, list[dict[str, Any]]] = {}
+    for pad in all_pads:
+        nname = str(pad.get("net", "")).strip()
+        if not nname or nname.lower().startswith("unconnected-"):
+            continue
+        pads_by_net.setdefault(nname, []).append(pad)
+
+    per_net: list[dict[str, Any]] = []
+    mst_edges: list[dict[str, Any]] = []
+    total_hpwl = 0.0
+    total_mst = 0.0
+
+    for nname, npads in sorted(pads_by_net.items()):
+        if len(npads) < 2:
+            continue
+        xs = [float(p["x"]) for p in npads]
+        ys = [float(p["y"]) for p in npads]
+        hpwl = (max(xs) - min(xs)) + (max(ys) - min(ys))
+        total_hpwl += hpwl
+
+        in_tree = [False] * len(npads)
+        min_d = [1e18] * len(npads)
+        parent = [-1] * len(npads)
+        min_d[0] = 0.0
+        net_mst_len = 0.0
+
+        for _ in range(len(npads)):
+            u = -1
+            best = 1e18
+            for idx in range(len(npads)):
+                if not in_tree[idx] and min_d[idx] < best:
+                    best = min_d[idx]
+                    u = idx
+            if u == -1:
+                break
+            in_tree[u] = True
+            if parent[u] != -1:
+                p_from = npads[parent[u]]
+                p_to = npads[u]
+                elen = math.hypot(float(p_to["x"]) - float(p_from["x"]), float(p_to["y"]) - float(p_from["y"]))
+                net_mst_len += elen
+                if nname not in zone_nets:
+                    mst_edges.append(
+                        {
+                            "net": nname,
+                            "ref1": str(p_from["reference"]),
+                            "ref2": str(p_to["reference"]),
+                            "x1": float(p_from["x"]),
+                            "y1": float(p_from["y"]),
+                            "x2": float(p_to["x"]),
+                            "y2": float(p_to["y"]),
+                        }
+                    )
+            ux, uy = float(npads[u]["x"]), float(npads[u]["y"])
+            for v in range(len(npads)):
+                if not in_tree[v]:
+                    d = math.hypot(float(npads[v]["x"]) - ux, float(npads[v]["y"]) - uy)
+                    if d < min_d[v]:
+                        min_d[v] = d
+                        parent[v] = u
+
+        total_mst += net_mst_len
+        per_net.append(
+            {
+                "net": nname,
+                "pad_count": len(npads),
+                "hpwl_mm": round(hpwl, 2),
+                "mst_airwire_mm": round(net_mst_len, 2),
+                "has_plane_zone": nname in zone_nets,
+            }
+        )
+
+    crossing_count = 0
+    pair_counts: dict[tuple[str, str], int] = {}
+    for i in range(len(mst_edges)):
+        e1 = mst_edges[i]
+        for j in range(i + 1, len(mst_edges)):
+            e2 = mst_edges[j]
+            if e1["net"] == e2["net"]:
+                continue
+            if _airwires_properly_cross(e1["x1"], e1["y1"], e1["x2"], e1["y2"], e2["x1"], e2["y1"], e2["x2"], e2["y2"]):
+                crossing_count += 1
+                comps = sorted({e1["ref1"], e1["ref2"], e2["ref1"], e2["ref2"]})
+                if len(comps) >= 2:
+                    key = (comps[0], comps[-1])
+                    pair_counts[key] = pair_counts.get(key, 0) + 1
+
+    top_pairs = [
+        {"components": [a, b], "crossings": cnt}
+        for (a, b), cnt in sorted(pair_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+    per_net.sort(key=lambda item: -item["hpwl_mm"])
+
+    return {
+        "status": "ok",
+        "pcb_path": str(resolved),
+        "passed": True,
+        "net_count": len(per_net),
+        "zone_plane_nets_excluded_from_crossings": sorted(zone_nets),
+        "total_hpwl_mm": round(total_hpwl, 2),
+        "total_mst_airwire_mm": round(total_mst, 2),
+        "airwire_crossing_count": crossing_count,
+        "crossing_component_pairs": top_pairs,
+        "longest_nets": per_net[:15],
     }
