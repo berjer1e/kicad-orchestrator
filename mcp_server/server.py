@@ -648,5 +648,10 @@ def export_project(
     }
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Run the FastMCP stdio server entrypoint."""
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

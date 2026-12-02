@@ -1,7 +1,7 @@
 {
   "name": "kicad-orchestrator",
   "displayName": "KiCad Orchestrator",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Host-agnostic KiCad 10 workflow: MCP backend plus Skills/Swarm coordinator with deterministic single-agent fallback, embedded schematic generation, netlists, PCB routing, ERC/DRC, mechanical checks, and manufacturing exports.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -259,7 +259,7 @@ def export_specctra_dsn(
             continue
         wiring_lines.append(
             f"    (via {_dsn_quote(via_ps_name)} {to_um(via['x'])} {to_um(-float(via['y']))} "
-            f"(net {_dsn_quote(vnet)}) (type protect))"
+            f"(net {_dsn_quote(vnet)}))"
         )
 
     layer_lines = "\n".join(

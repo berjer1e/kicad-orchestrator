@@ -1,0 +1,92 @@
+name: CI & Cross-OS QA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-and-packaging-matrix:
+    name: Unit QA (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package in editable mode
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run unit & edge-case test suites
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v
+          python -m unittest discover -s mcp_server -p "test_*.py" -v
+
+      - name: Verify CLI entrypoints (doctor & setup)
+        shell: python
+        run: |
+          import json, subprocess, sys
+          doc = subprocess.run(["kicad-mcp-doctor", "--json"], capture_output=True, text=True)
+          data = json.loads(doc.stdout)
+          assert data["offline_s_expr_tools_ready"] is True, data
+          cfg = subprocess.run(["kicad-mcp-setup", "--client", "generic"], capture_output=True, text=True, check=True)
+          parsed = json.loads(cfg.stdout)
+          assert "kicad_mcp" in parsed["mcpServers"], parsed
+          print("CLI entrypoints verified on", sys.platform)
+
+  kicad-integration-qa:
+    name: KiCad Integration QA (${{ matrix.kicad-image }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kicad-image: ["kicad/kicad:9.0", "kicad/kicad:10.0"]
+    container:
+      image: ${{ matrix.kicad-image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify kicad-cli version and run integration suite
+        run: |
+          kicad-cli --version
+          python3 -m venv /tmp/kicad_qa_venv
+          /tmp/kicad_qa_venv/bin/pip install --upgrade pip
+          /tmp/kicad_qa_venv/bin/pip install -e .
+          /tmp/kicad_qa_venv/bin/python -m unittest discover -s tests -p "test_integration_kicad.py" -v
+
+  build-package:
+    name: Build Wheel & Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and verify distribution archives
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          ls -la dist/
