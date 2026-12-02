@@ -77,6 +77,15 @@ class TestServerCliAndCrossOs(unittest.TestCase):
                         with self.assertRaises(FileNotFoundError):
                             cli_wrapper.discover_kicad_cli()
 
+    def test_doctor_wheel_mode_without_repo_files(self) -> None:
+        """Verify `doctor.diagnose()` succeeds in non-editable wheel mode when repo-only files are absent."""
+        with TemporaryDirectory() as fake_site:
+            with patch.object(doctor, "ROOT", Path(fake_site)):
+                diag = doctor.diagnose()
+                self.assertEqual(diag["install_mode"], "wheel")
+                self.assertTrue(diag["offline_s_expr_tools_ready"], diag)
+                self.assertNotEqual(diag["status"], "blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

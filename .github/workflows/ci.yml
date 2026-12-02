@@ -90,3 +90,23 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build
           ls -la dist/
+
+      - name: Smoke-test non-editable wheel in clean venv
+        run: |
+          python -m venv /tmp/wheel_smoke_venv
+          /tmp/wheel_smoke_venv/bin/pip install --upgrade pip
+          /tmp/wheel_smoke_venv/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel_smoke_venv/bin/python -c '
+          import json, subprocess
+          doc = subprocess.run(["/tmp/wheel_smoke_venv/bin/kicad-mcp-doctor", "--json"], capture_output=True, text=True)
+          data = json.loads(doc.stdout)
+          assert data["install_mode"] == "wheel", data
+          assert data["offline_s_expr_tools_ready"] is True, data
+          assert data["status"] != "blocked", data
+          cfg = subprocess.run(["/tmp/wheel_smoke_venv/bin/kicad-mcp-setup", "--client", "generic"], capture_output=True, text=True, check=True)
+          assert "kicad_mcp" in json.loads(cfg.stdout)["mcpServers"]
+          tool = subprocess.run(["/tmp/wheel_smoke_venv/bin/kicad-mcp-tool", "module", "--args", "{\"action\":\"list\"}"], capture_output=True, text=True, check=True)
+          assert "Mini560" in tool.stdout
+          print("WHEEL_SMOKE_OK")
+          '

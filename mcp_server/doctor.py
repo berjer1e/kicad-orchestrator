@@ -10,13 +10,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_PKG_DIR = Path(__file__).resolve().parent
+if str(_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(_PKG_DIR))
+
 try:
-    from cli_wrapper import discover_kicad_cli
-except ImportError:
     from .cli_wrapper import discover_kicad_cli
+except ImportError:
+    from cli_wrapper import discover_kicad_cli
 
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = _PKG_DIR.parent
 
 
 def _check(name: str, ok: bool, detail: str) -> dict[str, Any]:
@@ -42,29 +46,39 @@ def diagnose() -> dict[str, Any]:
     except FileNotFoundError as exc:
         checks.append(_check("kicad_cli", False, str(exc)))
 
-    schema_dir = ROOT / "mcp_server" / "schemas"
+    schema_dir = _PKG_DIR / "schemas"
+    schema_files = sorted(schema_dir.glob("*.json")) if schema_dir.is_dir() else []
     invalid: list[str] = []
-    for path in sorted(schema_dir.glob("*.json")):
+    for path in schema_files:
         try:
             json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            invalid.append(str(path.relative_to(ROOT)))
+            invalid.append(path.name)
     checks.append(
         _check(
             "schemas",
-            not invalid,
-            "all valid" if not invalid else f"invalid: {', '.join(invalid)}",
+            bool(schema_files) and not invalid,
+            f"all valid ({len(schema_files)})"
+            if (schema_files and not invalid)
+            else (f"invalid: {', '.join(invalid)}" if invalid else "no schema files found"),
         )
     )
-    checks.append(_check("mcp_config", (ROOT / "plugin" / "mcp_config.json").is_file(), "present"))
-    checks.append(_check("agent_contract", (ROOT / "AGENTS.md").is_file(), "present"))
-    import pcb_editor
+    is_source_checkout = (ROOT / "pyproject.toml").is_file() or (ROOT / "plugin").is_dir()
+    if is_source_checkout:
+        checks.append(_check("mcp_config", (ROOT / "plugin" / "mcp_config.json").is_file(), "present"))
+        checks.append(_check("agent_contract", (ROOT / "AGENTS.md").is_file(), "present"))
+
+    try:
+        from . import pcb_editor
+    except ImportError:
+        import pcb_editor
 
     java_bin, jar_path, fr_reason = pcb_editor._discover_freerouting_env()
     freerouting_ready = bool(java_bin and jar_path)
     core_ok = all(item["ok"] for item in checks if item["name"] != "kicad_cli")
     return {
         "status": "ok" if (core_ok and kicad_cli_ok) else ("degraded_no_kicad_cli" if core_ok else "blocked"),
+        "install_mode": "source" if is_source_checkout else "wheel",
         "offline_s_expr_tools_ready": core_ok,
         "kicad_cli_ready": kicad_cli_ok,
         "freerouting_ready": freerouting_ready,

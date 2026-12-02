@@ -8,7 +8,7 @@ version = "0.7.0"
 description = "Cross-platform KiCad 9/10 MCP server with pure-Python S-expression editing, Specctra Freerouting bridge, IPC-2221 audits, and deterministic verification."
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "AGPL-3.0-or-later"}
+license = "AGPL-3.0-or-later"
 authors = [
   {name = "berjer1e"}
 ]
@@ -17,7 +17,6 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Intended Audience :: Manufacturing",
-  "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
