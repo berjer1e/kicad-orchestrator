@@ -217,6 +217,35 @@ class TestLayoutAndInspectorEdgeCases(unittest.TestCase):
             self.assertNotEqual(Path(staged["saved_path"]).resolve(), pcb_path.resolve())
             self.assertTrue(Path(staged["saved_path"]).is_file())
 
+    def test_dry_run_diff_and_atomic_backup(self) -> None:
+        """Verify `dry_run=True` returns a diff preview without modifying disk, and real writes create `.bak` backups."""
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            proj = project_generator.create_kicad_project(str(tdir / "p"), "DryRunTest", 50.0, 40.0, layers=2, overwrite=True)
+            pcb_path = Path(proj["files"][0])
+            _, _, smd_fp = _write_test_libs(tdir / "libs")
+            pcb_editor.add_footprints_to_pcb(str(pcb_path), [{"fp_path": str(smd_fp), "reference": "C1", "x": 15.0, "y": 15.0}])
+            before = pcb_path.read_text(encoding="utf-8")
+
+            dry = pcb_editor.edit_pcb_layout(
+                str(pcb_path),
+                footprint_placements={"C1": {"x": 25.0, "y": 25.0}},
+                dry_run=True,
+            )
+            self.assertEqual(dry["status"], "dry_run")
+            self.assertFalse(dry["modified_in_place"])
+            self.assertGreater(dry["diff_summary"]["added_lines"], 0)
+            self.assertEqual(pcb_path.read_text(encoding="utf-8"), before)
+
+            real = pcb_editor.edit_pcb_layout(
+                str(pcb_path),
+                footprint_placements={"C1": {"x": 25.0, "y": 25.0}},
+                dry_run=False,
+            )
+            self.assertEqual(real["status"], "ok")
+            self.assertTrue(real["backup_path"] and Path(real["backup_path"]).is_file())
+            self.assertEqual(Path(real["backup_path"]).read_text(encoding="utf-8"), before)
+
 
 if __name__ == "__main__":
     unittest.main()

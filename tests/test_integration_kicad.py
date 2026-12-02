@@ -13,6 +13,7 @@ if str(_MCP_DIR) not in sys.path:
 
 import cli_wrapper
 import pcb_editor
+import run_tool
 import server
 
 
@@ -131,16 +132,47 @@ class TestKiCadCliIntegration(unittest.TestCase):
             )
             self.assertEqual(drc["status"], "ok")
             self.assertEqual(drc.get("counts", {}).get("unconnected_items", 0), 0)
+            critical_drc = [
+                v for v in drc.get("violations", [])
+                if v.get("type") in ("clearance", "shorting_items", "track_dangling")
+            ]
+            self.assertEqual(critical_drc, [], f"Critical DRC errors found: {critical_drc}")
+
+            layout_info = server.pcb_layout(action="read", pcb_path=pcb_path, compact=True)
+            self.assertEqual(layout_info["footprint_count"], 2)
+            self.assertEqual(layout_info["silkscreen_audit"]["undersized_text_count"], 0)
+            self.assertEqual(layout_info["silkscreen_audit"]["pad_overlap_warnings_count"], 0)
+
+            summary_path = tdir / "out" / "state_summary.json"
+            summary = run_tool.save_state_summary(pcb_path, str(summary_path))
+            self.assertEqual(summary["schema_version"], run_tool.STATE_SUMMARY_SCHEMA_VERSION)
+            self.assertIn("stages", summary["stage_report"])
+            self.assertTrue(summary_path.is_file())
 
             svg_out = tdir / "out" / "board.svg"
             gerb_out = tdir / "out" / "gerbers"
             drill_out = tdir / "out" / "drill"
             self.assertEqual(server.export_project(pcb_path, str(svg_out), export_type="pcb_svg")["status"], "ok")
-            self.assertTrue(svg_out.is_file())
+            self.assertTrue(svg_out.is_file() and svg_out.stat().st_size > 100)
             self.assertEqual(server.export_project(pcb_path, str(gerb_out), export_type="gerbers")["status"], "ok")
-            self.assertTrue(any(gerb_out.iterdir()))
+            gerber_files = [p.name for p in gerb_out.iterdir() if p.is_file()]
+            self.assertGreaterEqual(len(gerber_files), 5, f"Expected >=5 Gerber layers, got {gerber_files}")
             self.assertEqual(server.export_project(pcb_path, str(drill_out), export_type="drill")["status"], "ok")
-            self.assertTrue(any(drill_out.iterdir()))
+            drill_files = [p.name for p in drill_out.iterdir() if p.is_file()]
+            self.assertTrue(any(name.endswith(".drl") for name in drill_files), drill_files)
+
+    def test_golden_calculator_project_audit(self) -> None:
+        """Verify the checked-in Calculator golden PCB parses cleanly and emits a versioned state summary."""
+        calc_pcb = Path(__file__).resolve().parent.parent / "examples" / "calculator" / "Calculator.kicad_pcb"
+        if not calc_pcb.is_file():
+            self.skipTest("Golden Calculator project not present")
+        with TemporaryDirectory() as tmp:
+            summary_json = Path(tmp) / "calc_state.json"
+            res = run_tool.save_state_summary(str(calc_pcb), str(summary_json))
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["schema_version"], "1.0.0")
+            layout = server.pcb_layout(action="read", pcb_path=str(calc_pcb), compact=True)
+            self.assertGreaterEqual(layout["footprint_count"], 40)
 
 
 if __name__ == "__main__":

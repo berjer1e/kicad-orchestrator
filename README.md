@@ -91,6 +91,19 @@ kicad-mcp-tool --save-state-summary examples/calculator/Calculator.kicad_pcb exa
 
 ---
 
+## Capabilities vs External Requirements (Honest Matrix)
+
+| Workflow | Pure-Python Offline (No KiCad) | Requires `kicad-cli` (9/10) | Optional Java + `freerouting.jar` |
+| :--- | :---: | :---: | :---: |
+| Project / schematic / footprint / symbol generation | ✅ | — | — |
+| `footprint_info`, `anchor="center"`, layout/trace edits (`dry_run` diff + `.bak` atomic write) | ✅ | — | — |
+| `ratsnest`, `unrouted`, IPC-2221 `traces`, `mechanical` & silkscreen audits, `state_summary.json` (`v1.0.0`) | ✅ | — | — |
+| Built-in A* autorouter & 4-layer `fanout` | ✅ | — | — |
+| Specctra `.dsn`/`.ses` Freerouting autorouting | — | — | ✅ *(auto-falls back to A\*)* |
+| Native ERC, schematic-parity DRC, copper zone refill, Gerber/Drill/STEP/SVG/PDF/3D exports | — | ✅ | — |
+
+---
+
 ## Testing & Cross-OS CI
 
 Run the full unit and edge-case test suite with Python's built-in `unittest` (zero external test dependencies required):

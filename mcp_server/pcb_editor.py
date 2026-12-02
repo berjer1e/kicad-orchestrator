@@ -7,6 +7,7 @@ editing and 2-layer grid autorouting on `.kicad_pcb` files.
 
 from __future__ import annotations
 
+import difflib
 import heapq
 import json
 import math
@@ -23,6 +24,97 @@ try:
     import pcb_inspector
 except ImportError:
     from . import pcb_inspector
+
+
+def _assert_balanced_sexpr(text: str) -> None:
+    """Verify balanced parentheses and quotes before writing a `.kicad_pcb` file."""
+    depth = 0
+    in_quotes = False
+    escaped = False
+    for ch in text:
+        if in_quotes:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+        elif ch == '"':
+            in_quotes = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Refusing to write malformed S-expression: unexpected ')'.")
+    if depth != 0 or in_quotes:
+        raise ValueError("Refusing to write malformed S-expression: unbalanced parentheses or quotes.")
+
+
+def _safe_write_pcb(
+    source_text: str,
+    dest: Path,
+    new_text: str,
+    *,
+    dry_run: bool = False,
+    create_backup: bool = True,
+) -> dict[str, Any]:
+    """Validate S-expression balance, compute dry-run diff or atomically write `dest` with optional `.bak` backup."""
+    _assert_balanced_sexpr(new_text)
+    changed = new_text != source_text
+    if dry_run:
+        diff_lines = list(
+            difflib.unified_diff(
+                source_text.splitlines(),
+                new_text.splitlines(),
+                fromfile=dest.name,
+                tofile=f"{dest.name} (proposed)",
+                n=1,
+                lineterm="",
+            )
+        )
+        added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+        removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+        return {
+            "dry_run": True,
+            "changed": changed,
+            "backup_path": None,
+            "diff_summary": {
+                "added_lines": added,
+                "removed_lines": removed,
+                "preview": diff_lines[:30],
+            },
+        }
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    backup_path: str | None = None
+    if create_backup and dest.is_file() and changed:
+        bak = dest.with_name(dest.name + ".bak")
+        shutil.copy2(dest, bak)
+        backup_path = str(bak)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(dest.parent),
+            prefix=f".{dest.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            handle.write(new_text)
+            tmp_path = Path(handle.name)
+        os.replace(str(tmp_path), str(dest))
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    return {"dry_run": False, "changed": changed, "backup_path": backup_path}
 
 
 def _resolve_target_and_output(
@@ -883,6 +975,7 @@ def edit_pcb_layout(
     graphics: list[dict[str, Any]] | None = None,
     remove_footprints: list[str] | None = None,
     clear_graphics_layers: list[str] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Safely update Edge.Cuts, footprint placements/replacements/removals, silkscreen/graphics, and copper zones."""
     source, dest, lock_info = _resolve_target_and_output(pcb_path, output_path, suffix="_layout")
@@ -1049,13 +1142,15 @@ def edit_pcb_layout(
         final_text, cleaned_silk_count = _clean_board_silkscreen_globally(
             final_text, hide_value=bool(silk_cfg.get("hide_value", False))
         )
-    dest.write_text(final_text, encoding="utf-8")
+    write_meta = _safe_write_pcb(text, dest, final_text, dry_run=dry_run)
 
     return {
-        "status": "ok" if dest == source else "ok_staged",
+        "status": "dry_run" if dry_run else ("ok" if dest == source else "ok_staged"),
         "source_pcb": str(source),
         "saved_path": str(dest),
-        "modified_in_place": dest == source,
+        "modified_in_place": (not dry_run) and (dest == source),
+        "backup_path": write_meta.get("backup_path"),
+        **({"diff_summary": write_meta["diff_summary"]} if dry_run else {}),
         "moved_footprints": sorted(moved_refs),
         "replaced_footprints": sorted(replaced_refs),
         "removed_footprints": sorted(removed_refs),
@@ -1199,6 +1294,7 @@ def edit_pcb_traces(
     output_path: str | None = None,
     buses: list[dict[str, Any]] | None = None,
     clear_all: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Safely add or remove copper `(segment ...)`, `(via ...)`, and multi-pad `buses` with validated net IDs."""
     source, dest, lock_info = _resolve_target_and_output(pcb_path, output_path, suffix="_traces")
@@ -1287,13 +1383,15 @@ def edit_pcb_traces(
         added_via_count += 1
 
     final_text = _insert_before_board_end(text, new_blocks)
-    dest.write_text(final_text, encoding="utf-8")
+    write_meta = _safe_write_pcb(text, dest, final_text, dry_run=dry_run)
 
     return {
-        "status": "ok" if dest == source else "ok_staged",
+        "status": "dry_run" if dry_run else ("ok" if dest == source else "ok_staged"),
         "source_pcb": str(source),
         "saved_path": str(dest),
-        "modified_in_place": dest == source,
+        "modified_in_place": (not dry_run) and (dest == source),
+        "backup_path": write_meta.get("backup_path"),
+        **({"diff_summary": write_meta["diff_summary"]} if dry_run else {}),
         "removed_segments": removed_segments,
         "removed_vias": removed_vias,
         "added_segments": added_seg_count,

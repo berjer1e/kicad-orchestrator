@@ -98,16 +98,74 @@ def run_tool(tool_name: str, args: dict[str, Any] | None = None) -> Any:
     return func(**kwargs)
 
 
+STATE_SUMMARY_SCHEMA_VERSION = "1.0.0"
+
+
+def _build_stage_report(
+    layout: dict[str, Any],
+    ratsnest: dict[str, Any],
+    unrouted: dict[str, Any],
+    traces: dict[str, Any],
+    fit: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a compact stage-by-stage pass/fail report with concrete next actions."""
+    silk = layout.get("silkscreen_audit", {})
+    silk_ok = silk.get("undersized_text_count", 0) == 0 and silk.get("pad_overlap_warnings_count", 0) == 0
+    unrouted_ok = bool(unrouted.get("passed", False))
+    traces_ok = bool(traces.get("passed", False))
+    fit_ok = bool(fit.get("passed", False))
+
+    next_actions: list[str] = []
+    if not fit_ok:
+        next_actions.append("Resolve courtyard collisions, overhangs, or sideways edge connectors via pcb_layout(action='update').")
+    if not unrouted_ok:
+        next_actions.append("Route remaining unrouted/zone-only pads via pcb_traces(action='autoroute' or 'edit').")
+    if not traces_ok:
+        next_actions.append("Widen undersized power trunks via pcb_traces(action='widen').")
+    if not silk_ok:
+        next_actions.append("Clean overlapping or undersized silkscreen labels via pcb_layout(action='update', clean_silkscreen=True).")
+    if not next_actions:
+        next_actions.append("Run run_validations(validation_type='drc', schematic_parity=True) and export_project.")
+
+    stages = [
+        {
+            "stage": "layout_and_silkscreen",
+            "status": "pass" if silk_ok else "warn",
+            "footprint_count": layout.get("footprint_count", 0),
+            "silkscreen_issues": silk.get("undersized_text_count", 0) + silk.get("pad_overlap_warnings_count", 0),
+        },
+        {
+            "stage": "ratsnest",
+            "status": "pass",
+            "total_hpwl_mm": ratsnest.get("total_hpwl_mm", 0.0),
+            "airwire_crossing_count": ratsnest.get("airwire_crossing_count", 0),
+        },
+        {
+            "stage": "connectivity",
+            "status": "pass" if unrouted_ok else "fail",
+            "completely_unrouted": unrouted.get("counts", {}).get("completely_unrouted_count", 0),
+            "zone_only": unrouted.get("counts", {}).get("zone_only_count", 0),
+        },
+        {
+            "stage": "ipc2221_traces",
+            "status": "pass" if traces_ok else "fail",
+        },
+        {
+            "stage": "mechanical_fit",
+            "status": "pass" if fit_ok else "fail",
+            "edge_interfaces_failed": fit.get("summary", {}).get("edge_interfaces_failed", 0),
+        },
+    ]
+    return {
+        "schema_version": STATE_SUMMARY_SCHEMA_VERSION,
+        "passed_all": bool(unrouted_ok and traces_ok and fit_ok and silk_ok),
+        "stages": stages,
+        "next_actions": next_actions,
+    }
+
+
 def save_state_summary(pcb_path: str, output_json: str) -> dict[str, Any]:
-    """Run all core PCB inspections once and cache a unified compact state JSON file on disk.
-
-    Args:
-        pcb_path: Path to the target `.kicad_pcb` board file.
-        output_json: Destination path for the cached JSON summary.
-
-    Returns:
-        Compact confirmation dictionary with `status`, `output_json`, `bytes`, and pass/fail flags.
-    """
+    """Run all core PCB inspections once and cache a versioned compact state JSON file on disk."""
     resolved_pcb = Path(pcb_path).expanduser().resolve()
     out_file = Path(output_json).expanduser().resolve()
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -118,9 +176,12 @@ def save_state_summary(pcb_path: str, output_json: str) -> dict[str, Any]:
     unrouted = audit["unrouted_pads"]
     traces = audit["traces"]
     fit = audit["mechanical_fit"]
+    stage_report = _build_stage_report(layout, ratsnest, unrouted, traces, fit)
 
     payload = {
+        "schema_version": STATE_SUMMARY_SCHEMA_VERSION,
         "pcb_path": str(resolved_pcb),
+        "stage_report": stage_report,
         "inspect_pcb_layout": layout,
         "analyze_ratsnest": ratsnest,
         "find_unrouted_pads": unrouted,
@@ -132,9 +193,11 @@ def save_state_summary(pcb_path: str, output_json: str) -> dict[str, Any]:
 
     return {
         "status": "ok",
+        "schema_version": STATE_SUMMARY_SCHEMA_VERSION,
         "pcb_path": str(resolved_pcb),
         "output_json": str(out_file),
         "bytes": len(serialized.encode("utf-8")),
+        "stage_report": stage_report,
         "passed": {
             "unrouted_pads": bool(unrouted.get("passed", False)),
             "traces": bool(traces.get("passed", False)),

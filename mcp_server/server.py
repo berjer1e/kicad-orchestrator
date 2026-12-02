@@ -246,8 +246,9 @@ def pcb_layout(
     clear_graphics_layers: list[str] | None = None,
     graphics: list[dict[str, Any]] | None = None,
     output_path: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """CRUD for `.kicad_pcb` layout (`read`, `footprint_info`, `add`, `update`, `remove`). Supports `anchor='center'|'origin'`, `board_outline`, `footprint_placements`, `zones`, `clean_silkscreen` (global neighbor-aware), and `graphics`."""
+    """CRUD for `.kicad_pcb` layout (`read`, `footprint_info`, `add`, `update`, `remove`). Supports `anchor='center'|'origin'`, `dry_run=True` diff preview, atomic backup writes, `board_outline`, `footprint_placements`, `zones`, global `clean_silkscreen`, and `graphics`."""
     act = action.strip().lower()
     if act in ("footprint_info", "inspect_footprints", "footprints_info"):
         return pcb_inspector.inspect_footprint_files(fp_paths=fp_paths or [])
@@ -272,6 +273,7 @@ def pcb_layout(
             graphics=graphics,
             remove_footprints=remove_footprints,
             clear_graphics_layers=clear_graphics_layers,
+            dry_run=dry_run,
         )
     return {"status": "error", "error": f"Unsupported pcb_layout action '{action}'. Use: read, footprint_info, add, update, remove."}
 
@@ -361,8 +363,9 @@ def pcb_traces(
     freerouting_timeout_s: int = 120,
     cleanup_with_astar: bool = False,
     force_when_locked: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Manage copper routing: `edit` (segments/vias/buses/clear), `fanout` (4-layer SMD plane escape stubs+vias), `widen` (clearance-safe trunk widening), `autoroute` (pure-Python Specctra Freerouting + A* fallback), or `refill_zones`."""
+    """Manage copper routing: `edit` (segments/vias/buses/clear with `dry_run` diff & atomic backup), `fanout` (4-layer SMD plane escape stubs+vias), `widen` (clearance-safe trunk widening), `autoroute` (pure-Python Specctra Freerouting + A* fallback), or `refill_zones`."""
     act = action.strip().lower()
     if act in ("edit", "add", "clear", "buses"):
         return pcb_editor.edit_pcb_traces(
@@ -374,6 +377,7 @@ def pcb_traces(
             output_path=output_path,
             buses=buses,
             clear_all=clear_all or (act == "clear" and not clear_nets and not clear_bbox),
+            dry_run=dry_run,
         )
     if act in ("fanout", "fanout_vias"):
         return pcb_editor.fanout_power_vias(
