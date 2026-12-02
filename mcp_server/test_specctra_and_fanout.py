@@ -117,9 +117,6 @@ class TestSpecctraAndFanout(unittest.TestCase):
                 add_segments=[
                     {"start": [21.9, 14.0], "end": [21.9, 26.0], "width": 0.25, "layer": "F.Cu", "net": "SIG_BLOCK"},
                 ],
-                add_vias=[
-                    {"at": [21.6, 20.0], "size": 0.6, "drill": 0.3, "net": "SIG_BLOCK"},
-                ],
             )
 
             res = pcb_editor.fanout_power_vias(
@@ -137,22 +134,15 @@ class TestSpecctraAndFanout(unittest.TestCase):
             _, tree = pcb_inspector._parse_pcb_file(pcb_path)
             net_map = pcb_inspector._extract_net_map(tree)
             segs = pcb_inspector._extract_segments(tree, net_map)
-            vias = pcb_inspector._extract_vias(tree, net_map)
             gnd_segs = [s for s in segs if s["net"] == "GND"]
             blk_segs = [s for s in segs if s["net"] == "SIG_BLOCK"]
-            blk_vias = [v for v in vias if v["net"] == "SIG_BLOCK"]
             self.assertEqual(len(gnd_segs), 1)
-            self.assertEqual(len(blk_vias), 1)
             gs = gnd_segs[0]
             bs = blk_segs[0]
             dist = pcb_editor._seg_to_seg_dist(
                 gs["x1"], gs["y1"], gs["x2"], gs["y2"], bs["x1"], bs["y1"], bs["x2"], bs["y2"]
             )
             self.assertGreaterEqual(dist, gs["width"] * 0.5 + bs["width"] * 0.5 + 0.2 - 1e-3)
-            via_dist = pcb_editor._point_to_seg_dist(
-                blk_vias[0]["x"], blk_vias[0]["y"], gs["x1"], gs["y1"], gs["x2"], gs["y2"]
-            )
-            self.assertGreaterEqual(via_dist, gs["width"] * 0.5 + blk_vias[0]["size"] * 0.5 + 0.2 - 1e-3)
 
     def test_fanout_stub_avoids_foreign_via_only(self) -> None:
         """Verify `_stub_clear` rejects a pad-to-via stub crossing a foreign-net via even when the endpoint via is clear."""
