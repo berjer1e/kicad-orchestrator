@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -38,15 +40,21 @@ class TestServerCliAndCrossOs(unittest.TestCase):
                 self.assertEqual(gen_data, repo_data, f"Checked-in schema out of sync: {tool_name}.json")
 
     def test_run_tool_cli_args_file_and_error_handling(self) -> None:
-        """Verify `run_tool.main` handles `--args-file`, invalid JSON, and `doctor` cleanly."""
+        """Verify `run_tool.main` handles `--args-file`, invalid JSON, and `doctor` cleanly with captured stdout."""
         with TemporaryDirectory() as tmp:
             args_file = Path(tmp) / "args.json"
             args_file.write_text(json.dumps({"action": "list"}), encoding="utf-8")
-            rc = run_tool.main(["module", "--args-file", str(args_file)])
+            ok_buf = io.StringIO()
+            with redirect_stdout(ok_buf):
+                rc = run_tool.main(["module", "--args-file", str(args_file)])
             self.assertEqual(rc, 0)
+            self.assertIn("Mini560", ok_buf.getvalue())
 
-            rc_bad = run_tool.main(["module", "--args", "{not-json"])
+            err_buf = io.StringIO()
+            with redirect_stdout(err_buf):
+                rc_bad = run_tool.main(["module", "--args", "{not-json"])
             self.assertEqual(rc_bad, 1)
+            self.assertIn("Invalid arguments JSON", err_buf.getvalue())
 
             diag = doctor.diagnose()
             self.assertTrue(diag["offline_s_expr_tools_ready"])

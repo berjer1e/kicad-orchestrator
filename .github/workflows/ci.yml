@@ -74,8 +74,12 @@ jobs:
           /tmp/kicad_qa_venv/bin/python -m unittest discover -s tests -p "test_integration_kicad.py" -v
 
   build-package:
-    name: Build Wheel & Sdist
-    runs-on: ubuntu-latest
+    name: Wheel Build & Smoke QA (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -85,28 +89,56 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build and verify distribution archives
+      - name: Build wheel and sdist
         run: |
           python -m pip install --upgrade pip build
           python -m build
-          ls -la dist/
 
-      - name: Smoke-test non-editable wheel in clean venv
+      - name: Smoke-test non-editable wheel outside checkout
+        shell: python
         run: |
-          python -m venv /tmp/wheel_smoke_venv
-          /tmp/wheel_smoke_venv/bin/pip install --upgrade pip
-          /tmp/wheel_smoke_venv/bin/pip install dist/*.whl
-          cd /tmp
-          /tmp/wheel_smoke_venv/bin/python -c '
-          import json, subprocess
-          doc = subprocess.run(["/tmp/wheel_smoke_venv/bin/kicad-mcp-doctor", "--json"], capture_output=True, text=True)
-          data = json.loads(doc.stdout)
-          assert data["install_mode"] == "wheel", data
-          assert data["offline_s_expr_tools_ready"] is True, data
-          assert data["status"] != "blocked", data
-          cfg = subprocess.run(["/tmp/wheel_smoke_venv/bin/kicad-mcp-setup", "--client", "generic"], capture_output=True, text=True, check=True)
-          assert "kicad_mcp" in json.loads(cfg.stdout)["mcpServers"]
-          tool = subprocess.run(["/tmp/wheel_smoke_venv/bin/kicad-mcp-tool", "module", "--args", "{\"action\":\"list\"}"], capture_output=True, text=True, check=True)
-          assert "Mini560" in tool.stdout
-          print("WHEEL_SMOKE_OK")
-          '
+          import json, os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          assert wheels, "No wheel found in dist/"
+          whl = wheels[0].resolve()
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tdir = Path(tmp)
+              vdir = tdir / "wheel_venv"
+              subprocess.run([sys.executable, "-m", "venv", str(vdir)], check=True)
+              bin_dir = vdir / ("Scripts" if os.name == "nt" else "bin")
+              ext = ".exe" if os.name == "nt" else ""
+              pip_bin = bin_dir / f"pip{ext}"
+              subprocess.run([str(pip_bin), "install", "--quiet", str(whl)], check=True)
+
+              doc = subprocess.run(
+                  [str(bin_dir / f"kicad-mcp-doctor{ext}"), "--json"],
+                  cwd=str(tdir),
+                  capture_output=True,
+                  text=True,
+              )
+              data = json.loads(doc.stdout)
+              assert data["install_mode"] == "wheel", data
+              assert data["offline_s_expr_tools_ready"] is True, data
+              assert data["status"] != "blocked", data
+
+              cfg = subprocess.run(
+                  [str(bin_dir / f"kicad-mcp-setup{ext}"), "--client", "generic"],
+                  cwd=str(tdir),
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              assert "kicad_mcp" in json.loads(cfg.stdout)["mcpServers"]
+
+              tool = subprocess.run(
+                  [str(bin_dir / f"kicad-mcp-tool{ext}"), "module", "--args", json.dumps({"action": "list"})],
+                  cwd=str(tdir),
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              assert "Mini560" in tool.stdout
+              print("WHEEL_SMOKE_OK", sys.platform, data["status"])
