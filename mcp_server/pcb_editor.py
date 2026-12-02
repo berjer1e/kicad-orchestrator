@@ -1171,6 +1171,7 @@ def add_footprints_to_pcb(
     pcb_path: str,
     footprints: list[dict[str, Any]],
     output_path: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Insert library `.kicad_mod` footprints into a board at explicit coordinates (`anchor='origin'|'center'`, preserving `<Lib>:` prefix)."""
     source, dest, lock_info = _resolve_target_and_output(pcb_path, output_path, suffix="_footprints")
@@ -1225,8 +1226,18 @@ def add_footprints_to_pcb(
         added.append(ref)
     if errors:
         return {"status": "error", "errors": errors, "added_footprints": added}
-    dest.write_text(_insert_before_board_end(text, blocks), encoding="utf-8")
-    return {"status": "ok" if dest == source else "ok_staged", "source_pcb": str(source), "saved_path": str(dest), "added_footprints": added, "lock_files": lock_info.get("lock_files", [])}
+    final_text = _insert_before_board_end(text, blocks)
+    write_meta = _safe_write_pcb(text, dest, final_text, dry_run=dry_run)
+    return {
+        "status": "dry_run" if dry_run else ("ok" if dest == source else "ok_staged"),
+        "source_pcb": str(source),
+        "saved_path": str(dest),
+        "modified_in_place": (not dry_run) and dest == source,
+        "backup_path": write_meta.get("backup_path"),
+        **({"diff_summary": write_meta["diff_summary"]} if dry_run else {}),
+        "added_footprints": added,
+        "lock_files": lock_info.get("lock_files", []),
+    }
 
 
 def _item_matches_removal(

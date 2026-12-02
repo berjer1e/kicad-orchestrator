@@ -259,6 +259,7 @@ def pcb_layout(
             pcb_path=pcb_path,
             footprints=footprints or [],
             output_path=output_path,
+            dry_run=dry_run,
         )
     if act in ("update", "edit", "remove", "clean"):
         return pcb_editor.edit_pcb_layout(
@@ -367,6 +368,11 @@ def pcb_traces(
 ) -> dict[str, Any]:
     """Manage copper routing: `edit` (segments/vias/buses/clear with `dry_run` diff & atomic backup), `fanout` (4-layer SMD plane escape stubs+vias), `widen` (clearance-safe trunk widening), `autoroute` (pure-Python Specctra Freerouting + A* fallback), or `refill_zones`."""
     act = action.strip().lower()
+    if dry_run and act not in ("edit", "add", "clear", "buses"):
+        return {
+            "status": "error",
+            "error": f"dry_run is only supported for pcb_traces edit actions, not '{action}'.",
+        }
     if act in ("edit", "add", "clear", "buses"):
         return pcb_editor.edit_pcb_traces(
             pcb_path=pcb_path,

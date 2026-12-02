@@ -15,6 +15,7 @@ import electrical_editor
 import pcb_editor
 import pcb_inspector
 import project_generator
+import server
 
 
 def _write_test_libs(base_dir: Path) -> tuple[Path, Path, Path]:
@@ -224,7 +225,19 @@ class TestLayoutAndInspectorEdgeCases(unittest.TestCase):
             proj = project_generator.create_kicad_project(str(tdir / "p"), "DryRunTest", 50.0, 40.0, layers=2, overwrite=True)
             pcb_path = Path(proj["files"][0])
             _, _, smd_fp = _write_test_libs(tdir / "libs")
-            pcb_editor.add_footprints_to_pcb(str(pcb_path), [{"fp_path": str(smd_fp), "reference": "C1", "x": 15.0, "y": 15.0}])
+            add_footprint = {"fp_path": str(smd_fp), "reference": "C1", "x": 15.0, "y": 15.0}
+            before_add = pcb_path.read_text(encoding="utf-8")
+            add_preview = server.pcb_layout(
+                action="add",
+                pcb_path=str(pcb_path),
+                footprints=[add_footprint],
+                dry_run=True,
+            )
+            self.assertEqual(add_preview["status"], "dry_run")
+            self.assertGreater(add_preview["diff_summary"]["added_lines"], 0)
+            self.assertEqual(pcb_path.read_text(encoding="utf-8"), before_add)
+
+            server.pcb_layout(action="add", pcb_path=str(pcb_path), footprints=[add_footprint])
             before = pcb_path.read_text(encoding="utf-8")
 
             dry = pcb_editor.edit_pcb_layout(

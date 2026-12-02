@@ -71,13 +71,19 @@ class TestServerCliAndCrossOs(unittest.TestCase):
         self.assertIn("mcp", oc)
         self.assertEqual(oc["mcp"]["kicad_mcp"]["type"], "local")
 
+    def test_dry_run_rejects_unsupported_trace_actions(self) -> None:
+        """Verify dry-run cannot silently fall through to mutating fanout actions."""
+        result = server.pcb_traces(action="fanout", dry_run=True)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("only supported for pcb_traces edit actions", result["error"])
+
     def test_discover_kicad_cli_env_override_and_missing_error(self) -> None:
         """Verify `KICAD_CLI_PATH` override works and missing binary raises clear `FileNotFoundError`."""
         with TemporaryDirectory() as tmp:
             fake_cli = Path(tmp) / "kicad-cli"
             fake_cli.write_text("", encoding="utf-8")
             with patch.dict(os.environ, {"KICAD_CLI_PATH": str(fake_cli)}):
-                self.assertEqual(cli_wrapper.discover_kicad_cli(), fake_cli.resolve())
+                self.assertTrue(os.path.samefile(cli_wrapper.discover_kicad_cli(), fake_cli))
 
             with patch.dict(os.environ, {"KICAD_CLI_PATH": ""}, clear=False):
                 with patch.object(cli_wrapper.shutil, "which", return_value=None):

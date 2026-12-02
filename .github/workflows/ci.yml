@@ -61,6 +61,7 @@ jobs:
         kicad-image: ["kicad/kicad:9.0", "kicad/kicad:10.0"]
     container:
       image: ${{ matrix.kicad-image }}
+      options: --user 0:0
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
