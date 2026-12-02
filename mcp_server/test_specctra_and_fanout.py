@@ -144,6 +144,55 @@ class TestSpecctraAndFanout(unittest.TestCase):
             )
             self.assertGreaterEqual(dist, gs["width"] * 0.5 + bs["width"] * 0.5 + 0.2 - 1e-3)
 
+    def test_fanout_stub_avoids_foreign_via_only(self) -> None:
+        """Verify `_stub_clear` rejects a pad-to-via stub crossing a foreign-net via even when the endpoint via is clear."""
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            proj = project_generator.create_kicad_project(str(tdir / "proj"), "FanoutViaOnly", 40.0, 40.0, layers=4, overwrite=True)
+            pcb_path = proj["files"][0]
+            fp_path = tdir / "C_0805.kicad_mod"
+            _write_smd_footprint(fp_path)
+
+            pcb_editor.add_footprints_to_pcb(
+                pcb_path,
+                [{"fp_path": str(fp_path), "reference": "C1", "x": 20.0, "y": 20.0}],
+            )
+            electrical_editor.add_nets_to_pcb(pcb_path, ["GND", "SIG_BLOCK"])
+            electrical_editor.assign_pad_nets(
+                pcb_path,
+                [
+                    {"reference": "C1", "pad": "1", "net": "SIG_BLOCK"},
+                    {"reference": "C1", "pad": "2", "net": "GND"},
+                ],
+            )
+            pcb_editor.edit_pcb_traces(
+                pcb_path,
+                add_vias=[
+                    {"at": [21.65, 20.0], "size": 0.6, "drill": 0.3, "layers": ["F.Cu", "B.Cu"], "net": "SIG_BLOCK"},
+                ],
+            )
+
+            res = pcb_editor.fanout_power_vias(
+                pcb_path,
+                nets=["GND"],
+                stub_length_mm=1.8,
+                trace_width_mm=0.3,
+                via_size_mm=0.6,
+                via_drill_mm=0.3,
+                clearance_mm=0.2,
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["fanned_out_pads"], 1)
+
+            _, tree = pcb_inspector._parse_pcb_file(pcb_path)
+            net_map = pcb_inspector._extract_net_map(tree)
+            gnd_segs = [s for s in pcb_inspector._extract_segments(tree, net_map) if s["net"] == "GND"]
+            self.assertEqual(len(gnd_segs), 1)
+            gs = gnd_segs[0]
+            self.assertNotAlmostEqual(gs["y2"], 20.0, places=2)
+            via_dist = pcb_editor._point_to_seg_dist(21.65, 20.0, gs["x1"], gs["y1"], gs["x2"], gs["y2"])
+            self.assertGreaterEqual(via_dist, gs["width"] * 0.5 + 0.3 + 0.2 - 1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()
