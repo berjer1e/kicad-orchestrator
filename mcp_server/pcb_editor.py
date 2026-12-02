@@ -1823,13 +1823,81 @@ def fanout_power_vias(
             req = via_rad + float(ov.get("size", via_size_mm)) * 0.5 + (0.1 if str(ov.get("net", "")) == pad_net else clearance_mm)
             if d < req:
                 return False
-        for oseg in existing_segs:
+        for oseg in existing_segs + [
+            {
+                "x1": s["start"][0],
+                "y1": s["start"][1],
+                "x2": s["end"][0],
+                "y2": s["end"][1],
+                "width": s["width"],
+                "layer": s["layer"],
+                "net": s["net"],
+            }
+            for s in new_segs
+        ]:
             if str(oseg.get("net", "")) == pad_net:
                 continue
             if str(oseg.get("layer", "")) not in (pad_layer, "F.Cu", "B.Cu"):
                 continue
             d = _point_to_seg_dist(vx, vy, float(oseg["x1"]), float(oseg["y1"]), float(oseg["x2"]), float(oseg["y2"]))
             if d < via_rad + float(oseg.get("width", 0.25)) * 0.5 + clearance_mm:
+                return False
+        return True
+
+    def _stub_clear(
+        sx: float,
+        sy: float,
+        ex: float,
+        ey: float,
+        stub_w: float,
+        pad_net: str,
+        pad_layer: str,
+    ) -> bool:
+        """Check that the pad-to-via stub segment clears foreign-net pads, segments, and vias on `pad_layer`."""
+        half_w = stub_w * 0.5
+        for opad in all_pads:
+            if str(opad.get("net", "")) == pad_net:
+                continue
+            op_lyrs = opad.get("layers", [])
+            if not ("*.Cu" in op_lyrs or pad_layer in op_lyrs):
+                continue
+            opx, opy = float(opad["x"]), float(opad["y"])
+            hsx = float(opad.get("size_x", 1.0)) * 0.5
+            hsy = float(opad.get("size_y", 1.0)) * 0.5
+            d_rect = _seg_to_rect_dist(sx, sy, ex, ey, opx - hsx, opy - hsy, opx + hsx, opy + hsy)
+            if d_rect < half_w + clearance_mm:
+                return False
+        for oseg in existing_segs + [
+            {
+                "x1": s["start"][0],
+                "y1": s["start"][1],
+                "x2": s["end"][0],
+                "y2": s["end"][1],
+                "width": s["width"],
+                "layer": s["layer"],
+                "net": s["net"],
+            }
+            for s in new_segs
+        ]:
+            if str(oseg.get("net", "")) == pad_net or str(oseg.get("layer", "")) != pad_layer:
+                continue
+            d_seg = _seg_to_seg_dist(
+                sx,
+                sy,
+                ex,
+                ey,
+                float(oseg["x1"]),
+                float(oseg["y1"]),
+                float(oseg["x2"]),
+                float(oseg["y2"]),
+            )
+            if d_seg < half_w + float(oseg.get("width", 0.25)) * 0.5 + clearance_mm:
+                return False
+        for ov in existing_vias + [{"x": v["at"][0], "y": v["at"][1], "size": v["size"], "net": v["net"]} for v in new_vias]:
+            if str(ov.get("net", "")) == pad_net:
+                continue
+            d_via = _point_to_seg_dist(float(ov["x"]), float(ov["y"]), sx, sy, ex, ey)
+            if d_via < half_w + float(ov.get("size", via_size_mm)) * 0.5 + clearance_mm:
                 return False
         return True
 
@@ -1865,14 +1933,14 @@ def fanout_power_vias(
 
         pad_half = max(float(pad.get("size_x", 0.8)), float(pad.get("size_y", 0.8))) * 0.5
         base_dist = max(float(stub_length_mm), pad_half + via_rad + 0.25)
+        pdim = min(float(pad.get("size_x", trace_width_mm)), float(pad.get("size_y", trace_width_mm)))
+        stub_w = round(max(0.2, min(float(trace_width_mm), pdim * 0.85)), 3)
         placed = False
         for mult in (1.0, 1.4, 1.9):
             dist = base_dist * mult
             for ux, uy in dirs:
                 vx, vy = round(px + ux * dist, 4), round(py + uy * dist, 4)
-                if _via_clear(vx, vy, pnet, pad_lyr):
-                    pdim = min(float(pad.get("size_x", trace_width_mm)), float(pad.get("size_y", trace_width_mm)))
-                    stub_w = round(max(0.2, min(float(trace_width_mm), pdim * 0.85)), 3)
+                if _via_clear(vx, vy, pnet, pad_lyr) and _stub_clear(px, py, vx, vy, stub_w, pnet, pad_lyr):
                     new_segs.append(
                         {
                             "start": [round(px, 4), round(py, 4)],

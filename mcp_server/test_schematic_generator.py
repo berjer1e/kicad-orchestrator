@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import unittest
 
 from schematic_generator import create_schematic
 
@@ -64,3 +65,15 @@ def test_wire_starts_at_embedded_pin_connection_point() -> None:
         assert "(xy 93.98 60.96) (xy 99.06 60.96)" in text
         assert "(at 63.5 58.42 180)" in text
         assert "(at 99.06 58.42 0)" in text
+
+
+class TestSchematicGenerator(unittest.TestCase):
+    """Unittest suite wrapping schematic geometry regression checks."""
+
+    def test_wire_geometry(self) -> None:
+        """Run the embedded pin and outward wire geometry check."""
+        test_wire_starts_at_embedded_pin_connection_point()
+
+
+if __name__ == "__main__":
+    unittest.main()

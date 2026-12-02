@@ -284,7 +284,7 @@ def export_specctra_dsn(
         f"    (host_cad \"KiCad's Pcbnew\")\n"
         f'    (host_version "10.0")\n'
         f"  )\n"
-        f"  (resolution um 10)\n"
+        f"  (resolution um 1)\n"
         f"  (unit um)\n"
         f"  (structure\n"
         f"{layer_lines}\n"
