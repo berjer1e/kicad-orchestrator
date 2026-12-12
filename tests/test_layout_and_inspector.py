@@ -259,6 +259,51 @@ class TestLayoutAndInspectorEdgeCases(unittest.TestCase):
             self.assertTrue(real["backup_path"] and Path(real["backup_path"]).is_file())
             self.assertEqual(Path(real["backup_path"]).read_text(encoding="utf-8"), before)
 
+    def test_4layer_stackup_tht_internal_plane_and_analog_tht_protection(self) -> None:
+        """Verify 4-layer copper detection, THT internal-plane connectivity, and analog THT preservation metadata."""
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            proj = project_generator.create_kicad_project(str(tdir / "p"), "Audio4L", 60.0, 50.0, layers=4, overwrite=True)
+            pcb_path = Path(proj["files"][0])
+            jack_fp, hdr_fp, _ = _write_test_libs(tdir / "libs")
+            pcb_editor.add_footprints_to_pcb(
+                str(pcb_path),
+                [
+                    {"fp_path": str(jack_fp), "reference": "J_HP", "value": "3.5mm_TRS", "x": 52.0, "y": 25.0, "anchor": "center"},
+                    {"fp_path": str(hdr_fp), "reference": "C_HP_L", "value": "100uF_16V", "x": 25.0, "y": 25.0, "anchor": "center"},
+                ],
+            )
+            electrical_editor.add_nets_to_pcb(str(pcb_path), ["GND", "AUDIO_L"])
+            electrical_editor.assign_pad_nets(
+                str(pcb_path),
+                [
+                    {"reference": "J_HP", "pad": "1", "net": "GND"},
+                    {"reference": "C_HP_L", "pad": "1", "net": "GND"},
+                    {"reference": "J_HP", "pad": "2", "net": "AUDIO_L"},
+                    {"reference": "C_HP_L", "pad": "2", "net": "AUDIO_L"},
+                ],
+            )
+            filled_in1 = (
+                '\t(zone (net "GND") (net_name "GND") (layer "In1.Cu") (uuid "99999999-9999-9999-9999-999999999999")\n'
+                "\t\t(polygon (pts (xy 1 1) (xy 59 1) (xy 59 49) (xy 1 49)))\n"
+                "\t\t(filled_polygon (layer \"In1.Cu\") (pts (xy 1 1) (xy 59 1) (xy 59 49) (xy 1 49)))\n"
+                "\t)\n"
+            )
+            raw_pcb = pcb_path.read_text(encoding="utf-8")
+            end_i = raw_pcb.rfind(")")
+            pcb_path.write_text(raw_pcb[:end_i] + filled_in1 + ")\n", encoding="utf-8")
+
+            layout = pcb_inspector.inspect_pcb_layout(str(pcb_path), compact=True)
+            self.assertEqual(layout["board_stackup"]["layer_count"], 4)
+            self.assertEqual(layout["board_stackup"]["copper_layers"], ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"])
+            self.assertIn("C_HP_L", layout["mounting_technology"]["protected_analog_tht_refs"])
+            self.assertIn("J_HP", layout["mounting_technology"]["protected_analog_tht_refs"])
+
+            unrouted_gnd = pcb_inspector.find_unrouted_pads(str(pcb_path), net_filter="GND")
+            self.assertTrue(unrouted_gnd["passed"], unrouted_gnd)
+            self.assertEqual(unrouted_gnd["counts"]["routed_by_internal_plane_count"], 2)
+            self.assertEqual(unrouted_gnd["counts"]["zone_only_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

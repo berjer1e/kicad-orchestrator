@@ -170,7 +170,7 @@ class TestKiCadCliIntegration(unittest.TestCase):
             summary_json = Path(tmp) / "calc_state.json"
             res = run_tool.save_state_summary(str(calc_pcb), str(summary_json))
             self.assertEqual(res["status"], "ok")
-            self.assertEqual(res["schema_version"], "1.0.0")
+            self.assertEqual(res["schema_version"], run_tool.STATE_SUMMARY_SCHEMA_VERSION)
             layout = server.pcb_layout(action="read", pcb_path=str(calc_pcb), compact=True)
             self.assertGreaterEqual(layout["footprint_count"], 40)
 

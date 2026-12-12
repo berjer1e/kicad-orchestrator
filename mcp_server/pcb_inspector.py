@@ -980,16 +980,35 @@ def _extract_vias(tree: list[Any], net_map: dict[str, str]) -> list[dict[str, An
     return vias
 
 
+def _pts_bbox(pts_node: list[Any] | None) -> tuple[float, float, float, float] | None:
+    """Compute `(min_x, min_y, max_x, max_y)` from a `(pts (xy x y) ...)` S-expression node."""
+    if pts_node is None:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for xy in _child_nodes(pts_node, "xy"):
+        xs.append(_atom_float(xy, 1))
+        ys.append(_atom_float(xy, 2))
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _point_in_zone_fill(x: float, y: float, zone: dict[str, Any], margin_mm: float = 0.5) -> bool:
+    """Return True if `(x, y)` lies inside at least one filled polygon bbox (or outline bbox when filled) of `zone`."""
+    if not zone.get("has_filled_polygon"):
+        return False
+    boxes = zone.get("filled_bboxes") or ([zone["outline_bbox"]] if zone.get("outline_bbox") else [])
+    if not boxes:
+        return True
+    for bx0, by0, bx1, by1 in boxes:
+        if (bx0 - margin_mm) <= x <= (bx1 + margin_mm) and (by0 - margin_mm) <= y <= (by1 + margin_mm):
+            return True
+    return False
+
+
 def _extract_zones(tree: list[Any], net_map: dict[str, str]) -> list[dict[str, Any]]:
-    """Extract all copper `(zone ...)` records and fill polygon statistics.
-
-    Args:
-        tree: Root `kicad_pcb` S-expression list.
-        net_map: Legacy net ID-to-name lookup map.
-
-    Returns:
-        List of zone summary dictionaries.
-    """
+    """Extract all copper `(zone ...)` records, outline bounds, and fill polygon bounding boxes."""
     zones: list[dict[str, Any]] = []
     for zone in _child_nodes(tree, "zone"):
         if _first_child(zone, "keepout") is not None:
@@ -1000,12 +1019,19 @@ def _extract_zones(tree: list[Any], net_map: dict[str, str]) -> list[dict[str, A
             _first_child(zone, "net_name"),
         )
         layers = _extract_node_layers(zone)
+        poly_node = _first_child(zone, "polygon")
+        outline_bbox = _pts_bbox(_first_child(poly_node, "pts") if poly_node else None)
         filled_polygons = _child_nodes(zone, "filled_polygon")
         filled_point_count = 0
+        filled_bboxes: list[tuple[float, float, float, float]] = []
         for poly in filled_polygons:
             pts_node = _first_child(poly, "pts")
             if pts_node is not None:
-                filled_point_count += len(_child_nodes(pts_node, "xy"))
+                xy_nodes = _child_nodes(pts_node, "xy")
+                filled_point_count += len(xy_nodes)
+                fb = _pts_bbox(pts_node)
+                if fb is not None:
+                    filled_bboxes.append(fb)
         zones.append(
             {
                 "net": net_name,
@@ -1014,6 +1040,8 @@ def _extract_zones(tree: list[Any], net_map: dict[str, str]) -> list[dict[str, A
                 "has_filled_polygon": len(filled_polygons) > 0,
                 "filled_polygon_count": len(filled_polygons),
                 "filled_point_count": filled_point_count,
+                "outline_bbox": outline_bbox,
+                "filled_bboxes": filled_bboxes,
             }
         )
     return zones
@@ -1061,10 +1089,12 @@ def _extract_board_stackup(
     copper_layers: list[str] = []
     if layers_node:
         for child in layers_node[1:]:
-            if isinstance(child, list) and len(child) >= 3:
-                layer_name = _atom_str(child, 2)
-                if layer_name.endswith(".Cu"):
-                    copper_layers.append(layer_name)
+            if isinstance(child, list) and len(child) >= 2:
+                cand_name = _atom_str(child, 1)
+                if not cand_name.endswith(".Cu") and len(child) >= 3:
+                    cand_name = _atom_str(child, 2)
+                if cand_name.endswith(".Cu"):
+                    copper_layers.append(cand_name)
 
     edge_items = []
     for tag in ("gr_rect", "gr_line", "gr_poly", "gr_arc", "gr_circle"):
@@ -1306,6 +1336,49 @@ def _audit_pcb_silkscreen(
     }
 
 
+def _summarize_mounting_technology(
+    footprints: list[dict[str, Any]],
+    all_pads: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize THT vs SMD component counts and flag analog/audio THT parts that should not be downgraded to SMD MLCCs."""
+    pads_by_ref: dict[str, list[dict[str, Any]]] = {}
+    for p in all_pads:
+        pads_by_ref.setdefault(str(p.get("reference", "")), []).append(p)
+
+    tht_refs: list[str] = []
+    smd_refs: list[str] = []
+    protected_analog_tht: list[str] = []
+    analog_pat = re.compile(
+        r"uf|µf|film|mkp|wima|cp_radial|radial|audio|jack|3\.5mm|trs|xlr|rca|spdif|dip-?8|ne5532|opa2|lm4562|ec11|pot|48v|hp_|dac|adc|mic",
+        re.IGNORECASE,
+    )
+
+    for fp in footprints:
+        if _is_mounting_hole(fp):
+            continue
+        ref = str(fp.get("reference", ""))
+        fp_pads = pads_by_ref.get(ref, [])
+        has_tht = any(str(p.get("pad_type", "")) == "thru_hole" or "*.Cu" in p.get("layers", []) for p in fp_pads)
+        if has_tht:
+            tht_refs.append(ref)
+            meta = f"{ref} {fp.get('value', '')} {fp.get('library_link', '')} {fp.get('description', '')}"
+            if analog_pat.search(meta):
+                protected_analog_tht.append(ref)
+        else:
+            smd_refs.append(ref)
+
+    return {
+        "tht_footprint_count": len(tht_refs),
+        "smd_footprint_count": len(smd_refs),
+        "protected_analog_tht_refs": sorted(protected_analog_tht),
+        "analog_tht_policy": (
+            "Preserve THT electrolytic/film capacitors, DIP op-amp sockets, and THT audio connectors/controls "
+            "for signal linearity and mechanical strength; resolve collisions by relocating coordinates rather than "
+            "replacing analog THT parts with SMD MLCCs."
+        ),
+    }
+
+
 def inspect_pcb_layout(pcb_path: str, compact: bool = True) -> dict[str, Any]:
     """Inspect a `.kicad_pcb` layout for board bounds, stackup, footprints, traces, vias, zones, silkscreen, and locks.
 
@@ -1328,6 +1401,7 @@ def inspect_pcb_layout(pcb_path: str, compact: bool = True) -> dict[str, Any]:
     zones = _extract_zones(tree, net_map)
 
     board_stackup = _extract_board_stackup(tree, board_bbox, footprints)
+    mounting_technology = _summarize_mounting_technology(footprints, all_pads)
     silkscreen_audit = _audit_pcb_silkscreen(tree, footprints, all_pads, vias)
 
     non_mh_fps = [fp for fp in footprints if not _is_mounting_hole(fp)]
@@ -1367,6 +1441,7 @@ def inspect_pcb_layout(pcb_path: str, compact: bool = True) -> dict[str, Any]:
         "generator_version": _atom_str(_first_child(tree, "generator_version"), 1),
         "board_bbox": board_bbox,
         "board_stackup": board_stackup,
+        "mounting_technology": mounting_technology,
         "silkscreen_audit": silkscreen_audit,
         "footprint_count": len(footprints),
         "footprints": output_footprints,
@@ -1382,7 +1457,10 @@ def inspect_pcb_layout(pcb_path: str, compact: bool = True) -> dict[str, Any]:
             "sizes": sorted({round(v["size"], 4) for v in vias}),
         },
         "zone_count": len(zones),
-        "zones": zones,
+        "zones": [
+            {k: v for k, v in z.items() if k not in ("outline_bbox", "filled_bboxes")}
+            for z in zones
+        ],
         "occupancy": {
             "non_mounting_hole_footprint_count": len(non_mh_fps),
             "occupied_area_mm2": round(occupied_area, 4),
@@ -1504,10 +1582,22 @@ def find_unrouted_pads(
     checked_pads = 0
     ignored_pads = 0
     routed_by_segment = 0
+    routed_by_internal_plane = 0
     checked_nets: set[str] = set()
     zone_only_pads: list[dict[str, Any]] = []
     completely_unrouted_pads: list[dict[str, Any]] = []
     critical_gnd_pads: list[dict[str, Any]] = []
+
+    def _is_internal_cu(layer_name: str) -> bool:
+        """Return True if `layer_name` is an internal copper plane (`In*.Cu`)."""
+        return layer_name.startswith("In") and layer_name.endswith(".Cu")
+
+    def _touches_filled_internal_plane(tx: float, ty: float, tnet: str) -> bool:
+        """Return True if point `(tx, ty)` lies inside a filled internal (`In*.Cu`) zone of `tnet`."""
+        for z in zones_by_net.get(tnet, ()):
+            if any(_is_internal_cu(zl) for zl in z["layers"]) and _point_in_zone_fill(tx, ty, z):
+                return True
+        return False
 
     for pad in all_pads:
         net = pad["net"]
@@ -1531,6 +1621,7 @@ def find_unrouted_pads(
                     has_segment = True
                     break
 
+        has_via_to_internal_plane = False
         if not has_segment:
             for via in vias_by_net.get(net, ()):
                 via_touches_pad_layer = any(
@@ -1542,15 +1633,24 @@ def find_unrouted_pads(
                     if _via_connects_to_segment(via, segments_by_net, tolerance_mm):
                         has_segment = True
                         break
+                    if _touches_filled_internal_plane(via["x"], via["y"], net):
+                        has_via_to_internal_plane = True
+                        break
 
         if has_segment:
             routed_by_segment += 1
+            continue
+
+        is_tht_pad = "*.Cu" in pad_layers or str(pad.get("pad_type", "")) == "thru_hole"
+        if has_via_to_internal_plane or (is_tht_pad and _touches_filled_internal_plane(px, py, net)):
+            routed_by_internal_plane += 1
             continue
 
         matching_zones = [
             zone
             for zone in zones_by_net.get(net, ())
             if any(_layers_match(pad_layers, z_layer) for z_layer in zone["layers"])
+            and (not zone["has_filled_polygon"] or _point_in_zone_fill(px, py, zone))
         ]
 
         entry = {
@@ -1609,6 +1709,7 @@ def find_unrouted_pads(
             "ignored_pads": ignored_pads,
             "checked_multi_pad_nets": len(checked_nets),
             "routed_by_segment_count": routed_by_segment,
+            "routed_by_internal_plane_count": routed_by_internal_plane,
             "zone_only_count": len(zone_only_pads),
             "completely_unrouted_count": len(completely_unrouted_pads),
             "critical_gnd_missing_tracks_count": len(critical_gnd_pads),

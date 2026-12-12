@@ -98,7 +98,16 @@ def run_tool(tool_name: str, args: dict[str, Any] | None = None) -> Any:
     return func(**kwargs)
 
 
-STATE_SUMMARY_SCHEMA_VERSION = "1.0.0"
+STATE_SUMMARY_SCHEMA_VERSION = "1.1.0"
+
+TOOL_CALL_CHEATSHEET: dict[str, str] = {
+    "pcb_layout_update": "pcb_layout(action='update', pcb_path=..., footprint_placements={'REF': {'x': 10.0, 'y': 20.0, 'rotation': 0.0, 'anchor': 'center'}}, clean_silkscreen=True, dry_run=False)",
+    "pcb_nets_netclasses": "pcb_nets(action='set_netclasses', pcb_path=..., preset='standard_2layer'|'jlcpcb_4layer'|'dense_smd'|'high_current', classes=[...], patterns=[...], custom_rules=[...])",
+    "pcb_traces_fanout": "pcb_traces(action='fanout', pcb_path=..., nets=['GND', '+3.3VA', '+5VA'], stub_length_mm=1.0)",
+    "pcb_traces_autoroute": "pcb_traces(action='autoroute', pcb_path=..., router='auto'|'freerouting'|'astar', clearance_mm=0.2, min_width_mm=0.2)",
+    "pcb_traces_widen": "pcb_traces(action='widen', pcb_path=..., net_widths={'+5V': 0.6, 'GND': 0.6}, min_width_mm=0.2, auto_neckdown=True)",
+    "run_validations_drc": "run_validations(target_path=..., validation_type='drc', schematic_parity=True, refill_zones=True, compact=True)",
+}
 
 
 def _build_stage_report(
@@ -108,24 +117,36 @@ def _build_stage_report(
     traces: dict[str, Any],
     fit: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build a compact stage-by-stage pass/fail report with concrete next actions."""
+    """Build a compact stage-by-stage pass/fail report with exact MCP parameter hints."""
     silk = layout.get("silkscreen_audit", {})
     silk_ok = silk.get("undersized_text_count", 0) == 0 and silk.get("pad_overlap_warnings_count", 0) == 0
     unrouted_ok = bool(unrouted.get("passed", False))
     traces_ok = bool(traces.get("passed", False))
     fit_ok = bool(fit.get("passed", False))
+    protected_tht = layout.get("mounting_technology", {}).get("protected_analog_tht_refs", [])
 
     next_actions: list[str] = []
     if not fit_ok:
-        next_actions.append("Resolve courtyard collisions, overhangs, or sideways edge connectors via pcb_layout(action='update').")
+        tht_hint = f" (preserve analog THT parts {protected_tht[:8]} — relocate coordinates, do not replace with SMD)" if protected_tht else ""
+        next_actions.append(
+            f"Fix collisions/sideways edge connectors via pcb_layout(action='update', footprint_placements={{'REF': {{'x': ..., 'y': ..., 'rotation': ..., 'anchor': 'center'}}}}){tht_hint}."
+        )
     if not unrouted_ok:
-        next_actions.append("Route remaining unrouted/zone-only pads via pcb_traces(action='autoroute' or 'edit').")
+        next_actions.append(
+            "Route remaining unrouted/outer-zone-only pads via pcb_traces(action='fanout', nets=[...]) and pcb_traces(action='autoroute', router='auto')."
+        )
     if not traces_ok:
-        next_actions.append("Widen undersized power trunks via pcb_traces(action='widen').")
+        next_actions.append(
+            "Widen undersized power trunks via pcb_traces(action='widen', net_widths={'NET': width_mm}, auto_neckdown=True)."
+        )
     if not silk_ok:
-        next_actions.append("Clean overlapping or undersized silkscreen labels via pcb_layout(action='update', clean_silkscreen=True).")
+        next_actions.append(
+            "Clean overlapping or undersized silkscreen labels via pcb_layout(action='update', clean_silkscreen=True)."
+        )
     if not next_actions:
-        next_actions.append("Run run_validations(validation_type='drc', schematic_parity=True) and export_project.")
+        next_actions.append(
+            "Run run_validations(target_path=..., validation_type='drc', schematic_parity=True) and export_project."
+        )
 
     stages = [
         {
@@ -181,6 +202,7 @@ def save_state_summary(pcb_path: str, output_json: str) -> dict[str, Any]:
     payload = {
         "schema_version": STATE_SUMMARY_SCHEMA_VERSION,
         "pcb_path": str(resolved_pcb),
+        "tool_call_cheatsheet": TOOL_CALL_CHEATSHEET,
         "stage_report": stage_report,
         "inspect_pcb_layout": layout,
         "analyze_ratsnest": ratsnest,
