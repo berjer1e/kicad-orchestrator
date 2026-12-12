@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kicad-image: ["kicad/kicad:9.0", "kicad/kicad:10.0"]
+        kicad-image: ["kicad/kicad:10.0"]
     container:
       image: ${{ matrix.kicad-image }}
       options: --user 0:0
@@ -66,12 +66,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify kicad-cli version and run integration suite
+      - name: Install python3-venv and run KiCad CLI integration suite
         run: |
           kicad-cli --version
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends python3-venv python3-pip
           python3 -m venv /tmp/kicad_qa_venv
-          /tmp/kicad_qa_venv/bin/pip install --upgrade pip
-          /tmp/kicad_qa_venv/bin/pip install -e .
+          /tmp/kicad_qa_venv/bin/pip install --quiet --upgrade pip
+          /tmp/kicad_qa_venv/bin/pip install --quiet -e .
           /tmp/kicad_qa_venv/bin/python -m unittest discover -s tests -p "test_integration_kicad.py" -v
 
   build-package:

@@ -114,7 +114,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 
 GitHub Actions (`.github/workflows/ci.yml`) continuously validates:
 - **OS Matrix:** `ubuntu-latest`, `windows-latest`, `macos-latest` × **Python `3.11`, `3.12`, `3.13`**
-- **KiCad Integration Matrix:** real `kicad-cli` ERC/DRC/export checks on official `kicad/kicad:9.0` and `kicad/kicad:10.0` containers
+- **KiCad Integration QA:** real `kicad-cli` ERC/DRC/export checks on the official `kicad/kicad:10.0` container
 - **Package Build Check:** PEP 517 `sdist` + `wheel` verification
 
 ---
