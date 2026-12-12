@@ -70,7 +70,40 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
         "patterns": [],
     },
 }
+NETCLASS_PRESETS["jlcpcb_2layer"] = {
+    "classes": [
+        {"name": "Default", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Signal", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Bus", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Clock", "track_width": 0.25, "clearance": 0.25, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Power", "track_width": 0.50, "clearance": 0.20, "via_diameter": 0.80, "via_drill": 0.40},
+        {"name": "Power_High", "track_width": 1.00, "clearance": 0.25, "via_diameter": 1.00, "via_drill": 0.50},
+    ],
+    "patterns": list(NETCLASS_PRESETS["standard_2layer"]["patterns"]),
+}
 NETCLASS_PRESETS["jlcpcb_4layer"] = {
+    "classes": [
+        {"name": "Default", "track_width": 0.20, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Signal", "track_width": 0.18, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Bus", "track_width": 0.20, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Clock", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "Power", "track_width": 0.40, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Power_High", "track_width": 0.80, "clearance": 0.25, "via_diameter": 0.80, "via_drill": 0.40},
+    ],
+    "patterns": list(NETCLASS_PRESETS["standard_2layer"]["patterns"]),
+}
+NETCLASS_PRESETS["pcbway_2layer"] = {
+    "classes": [
+        {"name": "Default", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Signal", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Bus", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Clock", "track_width": 0.25, "clearance": 0.25, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "Power", "track_width": 0.50, "clearance": 0.20, "via_diameter": 0.80, "via_drill": 0.40},
+        {"name": "Power_High", "track_width": 1.00, "clearance": 0.25, "via_diameter": 1.00, "via_drill": 0.50},
+    ],
+    "patterns": list(NETCLASS_PRESETS["standard_2layer"]["patterns"]),
+}
+NETCLASS_PRESETS["pcbway_4layer"] = {
     "classes": [
         {"name": "Default", "track_width": 0.20, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
         {"name": "Signal", "track_width": 0.18, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
@@ -181,15 +214,11 @@ def add_nets_to_pcb(
 def _replace_or_insert_pad_net(pad_block: str, net_name: str) -> str:
     """Replace or insert `(net ...)` and ensure a `(uuid ...)` exists on a pad S-expression."""
     quoted = _quote_net(net_name)
-    replacement = f'\t\t\t(net "{quoted}")'
-    if re.search(r'\(net\s+(?:"[^"]*"|\d+)\)', pad_block):
-        updated = re.sub(
-            r'\t+\(net\s+(?:"[^"]*"|\d+)\)',
-            replacement,
-            pad_block,
-            count=1,
-        )
+    net_pat = r'\(net\s+(?:\d+\s+)?"[^"]*"\)|\(net\s+\d+\)'
+    if re.search(net_pat, pad_block):
+        updated = re.sub(net_pat, f'(net "{quoted}")', pad_block, count=1)
     else:
+        replacement = f'\t\t\t(net "{quoted}")'
         marker = re.search(r'\n(\s*)\((?:pinfunction|pintype|uuid)\b', pad_block)
         if marker:
             updated = pad_block[: marker.start()] + "\n" + replacement + pad_block[marker.start() :]
@@ -524,3 +553,150 @@ def resolve_net_widths_from_pro(
 ) -> dict[str, float]:
     """Resolve per-net track widths from `<stem>.kicad_pro` classes, assignments, and glob patterns."""
     return {net: info["track_width"] for net, info in resolve_netclasses_from_pro(pcb_path, net_names).items()}
+
+
+def parse_kicad_netlist(netlist_text: str) -> dict[str, Any]:
+    """Parse a KiCad S-expression `.net` file into `{components, nets, assignments}`."""
+    try:
+        import pcb_inspector
+    except ImportError:
+        from . import pcb_inspector
+
+    tree = pcb_inspector._parse_sexpr(netlist_text)
+    components: list[dict[str, str]] = []
+    nets: list[str] = []
+    assignments: list[dict[str, str]] = []
+
+    comp_section = pcb_inspector._first_child(tree, "components")
+    if comp_section:
+        for comp in pcb_inspector._child_nodes(comp_section, "comp"):
+            ref_node = pcb_inspector._first_child(comp, "ref")
+            val_node = pcb_inspector._first_child(comp, "value")
+            fp_node = pcb_inspector._first_child(comp, "footprint")
+            ref = str(ref_node[1]) if ref_node and len(ref_node) >= 2 else ""
+            if ref:
+                components.append({
+                    "reference": ref,
+                    "value": str(val_node[1]) if val_node and len(val_node) >= 2 else "",
+                    "footprint": str(fp_node[1]) if fp_node and len(fp_node) >= 2 else "",
+                })
+
+    nets_section = pcb_inspector._first_child(tree, "nets")
+    if nets_section:
+        for net_node in pcb_inspector._child_nodes(nets_section, "net"):
+            name_node = pcb_inspector._first_child(net_node, "name")
+            net_name = str(name_node[1]) if name_node and len(name_node) >= 2 else ""
+            if not net_name or net_name.startswith("unconnected-("):
+                continue
+            nets.append(net_name)
+            for node in pcb_inspector._child_nodes(net_node, "node"):
+                ref_n = pcb_inspector._first_child(node, "ref")
+                pin_n = pcb_inspector._first_child(node, "pin")
+                if ref_n and pin_n and len(ref_n) >= 2 and len(pin_n) >= 2:
+                    assignments.append({
+                        "reference": str(ref_n[1]),
+                        "pad": str(pin_n[1]),
+                        "net": net_name,
+                    })
+
+    return {"components": components, "nets": sorted(set(nets)), "assignments": assignments}
+
+
+def sync_pcb_from_schematic(
+    pcb_path: str,
+    sch_path: str = "",
+    output_path: str | None = None,
+    cli: Any | None = None,
+    netlist_file: str = "",
+    strict: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Export `.kicad_sch` netlist via `kicad-cli` (or read `netlist_file`) and sync nets/pads onto `.kicad_pcb`."""
+    import tempfile
+
+    try:
+        import pcb_inspector
+    except ImportError:
+        from . import pcb_inspector
+
+    pcb = Path(pcb_path).expanduser().resolve()
+    if not pcb.is_file():
+        return {"status": "error", "error": f"PCB file not found: {pcb}"}
+
+    net_text = ""
+    if netlist_file:
+        nf = Path(netlist_file).expanduser().resolve()
+        if not nf.is_file():
+            return {"status": "error", "error": f"Netlist file not found: {nf}"}
+        net_text = nf.read_text(encoding="utf-8", errors="replace")
+    else:
+        sch = Path(sch_path).expanduser().resolve() if sch_path else pcb.with_suffix(".kicad_sch")
+        if not sch.is_file():
+            return {"status": "error", "error": f"Schematic file not found: {sch}"}
+        if cli is None:
+            try:
+                from cli_wrapper import KiCadCLI
+            except ImportError:
+                from .cli_wrapper import KiCadCLI
+            cli = KiCadCLI()
+        with tempfile.TemporaryDirectory(prefix="kicad_sch_sync_") as tmp:
+            out_net = Path(tmp) / f"{sch.stem}.net"
+            exp = cli.export_sch_netlist(str(sch), str(out_net))
+            if exp.get("status") not in ("ok", "ok_staged") or not out_net.is_file():
+                return {"status": "error", "error": f"Failed to export schematic netlist: {exp}"}
+            net_text = out_net.read_text(encoding="utf-8", errors="replace")
+
+    parsed = parse_kicad_netlist(net_text)
+    layout = pcb_inspector.inspect_pcb_layout(str(pcb), compact=False)
+    pcb_refs = {
+        str(fp.get("reference") or fp.get("ref") or "")
+        for fp in layout.get("footprints", [])
+        if fp.get("reference") or fp.get("ref")
+    }
+    sch_refs = {c["reference"] for c in parsed["components"] if not c["reference"].startswith("#")}
+
+    missing_on_pcb = sorted(sch_refs - pcb_refs)
+    extra_on_pcb = sorted(r for r in (pcb_refs - sch_refs) if not r.upper().startswith(("H", "FID", "TP", "MH")))
+
+    applicable_assignments = [
+        a for a in parsed["assignments"] if a["reference"] in pcb_refs
+    ]
+    if dry_run:
+        return {
+            "status": "ok",
+            "dry_run": True,
+            "pcb_path": str(pcb),
+            "schematic_components": len(sch_refs),
+            "pcb_components": len(pcb_refs),
+            "missing_on_pcb": missing_on_pcb,
+            "extra_on_pcb": extra_on_pcb,
+            "net_count": len(parsed["nets"]),
+            "assignments_planned": len(applicable_assignments),
+        }
+
+    target_pcb = output_path or str(pcb)
+    if parsed["nets"]:
+        decl_res = add_nets_to_pcb(str(pcb), parsed["nets"], output_path=target_pcb)
+        if decl_res.get("status") == "error":
+            return decl_res
+        working_pcb = str(decl_res.get("output_path") or target_pcb)
+    else:
+        working_pcb = target_pcb
+
+    assign_res = assign_pad_nets(
+        working_pcb,
+        applicable_assignments,
+        output_path=target_pcb,
+        strict=strict,
+    )
+    return {
+        "status": assign_res.get("status", "ok"),
+        "pcb_path": str(assign_res.get("output_path") or target_pcb),
+        "schematic_components": len(sch_refs),
+        "pcb_components": len(pcb_refs),
+        "missing_on_pcb": missing_on_pcb,
+        "extra_on_pcb": extra_on_pcb,
+        "net_count": len(parsed["nets"]),
+        "assignments_applied": len(applicable_assignments),
+        "assign_details": assign_res,
+    }

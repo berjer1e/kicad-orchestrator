@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "category": "emc_rf_si_and_subcircuits",
+  "emc_rf_si": [
+    {
+      "id": "eddy_currents_and_nofill",
+      "name": "Eddy Currents & No-Copper Keepout Zones",
+      "rules": [
+        "RF / PCB Antennas (ESP32, Bluetooth QCC5125, Wi-Fi): place copper keepout (no pour, no tracks, no vias) on ALL layers under and around the antenna clearance zone (including stacked/mezzanine boards).",
+        "Unshielded power inductors: avoid routing sensitive analog/audio traces underneath; copper directly under open-core inductors suffers eddy-current losses and reduces inductance."
+      ]
+    },
+    {
+      "id": "pcb_trace_antennas",
+      "name": "PCB Trace Antennas (IFA / MIFA / Meander 2.4 GHz)",
+      "rules": [
+        "Feed with 50-ohm coplanar waveguide / microstrip over solid GND reference plane.",
+        "Include pi-matching network (3x 0402 footprints: shunt-series-shunt) right at the antenna feed point.",
+        "Keep antenna at board corner/edge away from metal enclosures, batteries, and USB shields."
+      ]
+    },
+    {
+      "id": "impedance_and_crosstalk",
+      "name": "Controlled Impedance, Return Path & 3W Rule",
+      "rules": [
+        "Standard targets: 50 ohm single-ended RF, 90 ohm differential USB D+/D-, 100 ohm differential Ethernet/HDMI/LVDS.",
+        "3W rule: keep center-to-center spacing >= 3x trace width between high-speed/clock/analog lines to cut crosstalk.",
+        "Continuous return path: never route high-speed signals (USB, I2S, SPI, CLK) across a split in their reference GND plane.",
+        "AGND/DGND: prefer a single solid GND plane with strict physical partitioning of analog vs digital zones (or a single star bridge under ADC/DAC)."
+      ]
+    }
+  ],
+  "standard_subcircuits": [
+    {"id": "decoupling_stack", "rule": "100 nF X7R MLCC within <= 5-8 mm of every IC VDD pin + 4.7-10 uF bulk cap per rail/block."},
+    {"id": "i2c_pullups", "rule": "External pull-ups on SDA/SCL to Vdd (typically 4.7 kOhm at 100 kHz, 2.2 kOhm at 400 kHz); keep bus capacitance < 400 pF."},
+    {"id": "open_drain_reset", "rule": "NRST / EN pin: 10 kOhm pull-up to VDD + 100 nF cap to GND for clean power-on reset."},
+    {"id": "crystal_load_caps", "rule": "Place crystal <= 10-15 mm from MCU; C_load1 = C_load2 = 2*(CL - Cstray), typically 12-22 pF C0G/NP0; guard with GND ring."},
+    {"id": "mosfet_gate_drive", "rule": "Series gate resistor (10-100 Ohm) to damp ringing + gate-to-source pull-down (10-100 kOhm) so FET stays OFF during MCU reset."},
+    {"id": "rc_button_debounce", "rule": "10 kOhm pull-up + 1 kOhm series + 100 nF cap to GND (tau ~ 1 ms) to filter mechanical switch bounce."},
+    {"id": "adc_input_protection", "rule": "Voltage divider + 100 nF filter cap (lowers source impedance for ADC S&H) + Schottky clamping diodes to VDD/GND."},
+    {"id": "audio_coupling_and_bias", "rule": "Use film or C0G/NP0 capacitors in audio signal path (avoid X5R/X7R piezoelectric distortion); keep analog THT parts intact when specified."}
+  ]
+}

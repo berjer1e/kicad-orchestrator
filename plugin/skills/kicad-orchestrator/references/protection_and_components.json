@@ -1,0 +1,63 @@
+{
+  "schema_version": "1.0",
+  "category": "protection_and_components",
+  "protection_patterns": [
+    {
+      "id": "pcb_spark_gap",
+      "name": "PCB Spark Gap (Two Opposing Copper Triangles)",
+      "purpose": "Low-cost secondary ESD / high-voltage surge diversion to chassis/earth GND.",
+      "rules": [
+        "Expose bare copper (remove solder mask over the triangle tips).",
+        "Typical gap 0.15-0.30 mm (~1-2 kV breakdown in air); never rely on it alone for low-voltage IC ESD (pair with TVS)."
+      ]
+    },
+    {
+      "id": "make_first_break_last",
+      "name": "Make-First, Break-Last Contacts",
+      "purpose": "Prevent latch-up and ESD damage on hot-plug edge connectors.",
+      "rules": [
+        "Extend GND fingers longer toward board edge so GND connects first on insertion and disconnects last on removal.",
+        "Power fingers medium length; signal/data fingers shortest."
+      ]
+    },
+    {
+      "id": "pptc_polyfuse",
+      "name": "Resettable Fuse (PPTC / Polyfuse)",
+      "purpose": "Self-resetting overcurrent protection on USB VBUS or DC input.",
+      "rules": [
+        "Select Ihold >= 1.25x max continuous load current (derate for ambient temp).",
+        "Place upstream of TVS diode so TVS crowbar trips the PPTC on sustained overvoltage."
+      ]
+    },
+    {
+      "id": "one_time_fuse",
+      "name": "Fast/Slow-Blow Fuse (SMD/Glass)",
+      "purpose": "Hard fault isolation for high-energy Li-Ion battery packs or mains inputs.",
+      "rules": [
+        "Place as close to battery/power entry terminal as possible before any branch traces."
+      ]
+    },
+    {
+      "id": "tvs_and_zener",
+      "name": "TVS Diode vs Zener Clamp",
+      "rules": [
+        "TVS: fast nanosecond ESD/surge clamping on power rails (unidirectional) or bipolar audio/data lines (bidirectional); choose Vrwm >= max operating voltage.",
+        "Zener: steady voltage reference/clamp with series current-limiting resistor; too slow for sharp ESD pulses alone.",
+        "Place TVS/ESD arrays directly at the connector entry before traces branch to ICs."
+      ]
+    },
+    {
+      "id": "pmos_reverse_polarity",
+      "name": "P-MOSFET Reverse Polarity Protection",
+      "purpose": "Near-zero voltage drop reverse-battery/DC-input protection (replaces Schottky diode).",
+      "rules": [
+        "Drain to Vin, Source to Vload, Gate to GND via pull-down; add Gate-Source Zener (e.g. 12 V) + resistor if Vin > Vgs_max."
+      ]
+    }
+  ],
+  "component_classes": {
+    "passives": ["Resistor (thick/thin film, shunt)", "Capacitor (MLCC C0G/NP0 for audio/RF, X7R/X5R for decoupling, Electrolytic/Polymer bulk)", "Inductor (shielded ferrite for buck/boost, common-mode choke, ferrite bead)"],
+    "semiconductors": ["Diode (Schottky, fast recovery, Zener, TVS, LED)", "Transistor (N/P-MOSFET, BJT, JFET)", "IC (MCU, Op-Amp, DAC/ADC, LDO, Switching Reg, ESD array, Gate driver)"],
+    "electromechanical": ["Connectors (USB-C, JST-XH/PH, TRS/XLR, PinHeader/PinSocket, KF301)", "Switches/Encoders (Tactile, Toggle, EC11)", "Crystals/Oscillators (HC-49S, SMD 3225)", "Mounting holes (M2.5/M3 PTH/NPTH)"]
+  }
+}

@@ -272,6 +272,16 @@ def main(argv: list[str] | None = None) -> int:
         metavar=("PCB_PATH", "OUTPUT_JSON"),
         help="Run layout/unrouted/trace/fit inspections once and write state JSON to disk",
     )
+    parser.add_argument(
+        "--record-trajectory",
+        action="store_true",
+        help="Append compact before/after PCB metrics and reward_delta to output/trajectories/<session>.jsonl",
+    )
+    parser.add_argument(
+        "--session-id",
+        default="default",
+        help="Trajectory session identifier when --record-trajectory or KICAD_MCP_TRAJECTORY_LOG=1 is active",
+    )
     parsed = parser.parse_args(argv)
 
     if parsed.sync_schemas:
@@ -316,7 +326,35 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "error", "error": "Tool arguments must decode to a JSON object."}))
         return 1
 
+    import trajectory_logger
+
+    record_traj = trajectory_logger.is_trajectory_recording_enabled(parsed.record_trajectory)
+    pcb_candidate = str(tool_args.get("pcb_path") or tool_args.get("target_path") or "")
+    metrics_before = trajectory_logger.collect_compact_pcb_metrics(pcb_candidate) if record_traj and pcb_candidate else None
+
     result = run_tool(parsed.tool_name, tool_args)
+
+    if record_traj:
+        after_pcb = str(
+            (result.get("pcb_path") or result.get("output_path") if isinstance(result, dict) else None)
+            or pcb_candidate
+        )
+        metrics_after = trajectory_logger.collect_compact_pcb_metrics(after_pcb) if after_pcb else None
+        proj_dir = (
+            Path(str(tool_args["project_dir"]))
+            if tool_args.get("project_dir")
+            else (Path(after_pcb).expanduser().resolve().parent if after_pcb else Path.cwd())
+        )
+        trajectory_logger.append_trajectory_record(
+            project_dir=proj_dir,
+            tool_name=parsed.tool_name,
+            args=tool_args,
+            result=result,
+            metrics_before=metrics_before,
+            metrics_after=metrics_after,
+            session_id=parsed.session_id,
+        )
+
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if not (isinstance(result, dict) and result.get("status") == "error") else 1
 

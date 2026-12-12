@@ -1,0 +1,171 @@
+{
+  "schema_version": "1.0",
+  "category": "power_supply_topologies",
+  "topologies": [
+    {
+      "id": "buck",
+      "name": "Buck (Step-Down) Converter",
+      "formula": "Vout = D * Vin",
+      "isolated": false,
+      "polarity": "non_inverting",
+      "vout_relation": "Vout <= Vin",
+      "input_current": "discontinuous_chopped",
+      "output_current": "continuous_smooth",
+      "switch_voltage_stress": "Vin",
+      "pcb_layout_rules": [
+        "Minimize hot loop area: input ceramic cap -> high-side switch -> catch diode/low-side FET -> GND.",
+        "Keep SW node short and wide enough for current, not oversized (radiates EMI).",
+        "Place input decoupling cap as close as possible to VIN and GND pins."
+      ]
+    },
+    {
+      "id": "boost",
+      "name": "Boost (Step-Up) Converter",
+      "formula": "Vout = (1 / (1 - D)) * Vin",
+      "isolated": false,
+      "polarity": "non_inverting",
+      "vout_relation": "Vout >= Vin",
+      "input_current": "continuous_smooth",
+      "output_current": "discontinuous_chopped",
+      "switch_voltage_stress": "Vout",
+      "pcb_layout_rules": [
+        "Minimize output hot loop: low-side switch -> catch diode -> output cap -> GND.",
+        "No copper pour directly under unshielded boost inductor if sensitive analog traces are nearby.",
+        "Route feedback (FB) divider away from SW node and inductor."
+      ]
+    },
+    {
+      "id": "buck_boost",
+      "name": "Inverting Buck-Boost Converter",
+      "formula": "Vout = -(D / (1 - D)) * Vin",
+      "isolated": false,
+      "polarity": "inverting",
+      "vout_relation": "Vout < or > Vin",
+      "input_current": "discontinuous_chopped",
+      "output_current": "discontinuous_chopped",
+      "switch_voltage_stress": "Vin + |Vout|",
+      "watchouts": [
+        "Output polarity is reversed relative to input; orient polarized output capacitors carefully (+ to GND)."
+      ]
+    },
+    {
+      "id": "flyback",
+      "name": "Flyback Topology",
+      "formula": "Vout = (D / (n * (1 - D))) * Vin",
+      "isolated": true,
+      "polarity": "configurable_pos_or_neg",
+      "vout_relation": "Vout < or > Vin",
+      "input_current": "discontinuous_chopped",
+      "output_current": "discontinuous_chopped",
+      "key_traits": [
+        "Simplest isolated topology; coupled inductor acts as both transformer and energy storage.",
+        "Supports multiple isolated output rails via extra secondary windings."
+      ],
+      "pcb_layout_rules": [
+        "Maintain creepage/clearance isolation slot between primary and secondary ground planes.",
+        "Place RCD snubber/clamp tight across primary winding to absorb leakage inductance spikes."
+      ]
+    },
+    {
+      "id": "forward",
+      "name": "Forward Topology",
+      "formula": "Vout = (D / n) * Vin",
+      "isolated": true,
+      "polarity": "configurable",
+      "vout_relation": "Vout < or > Vin",
+      "input_current": "discontinuous_chopped",
+      "output_current": "continuous_smooth",
+      "key_traits": [
+        "Transformer-coupled buck variant; requires core reset winding + reset diode every cycle."
+      ]
+    },
+    {
+      "id": "two_transistor_forward",
+      "name": "Two-Transistor Forward Converter",
+      "formula": "Vout = (D / n) * Vin",
+      "isolated": true,
+      "polarity": "configurable",
+      "vout_relation": "Vout < or > Vin",
+      "switch_voltage_stress": "Vin (clamped by primary diodes; no extra reset winding required)",
+      "key_traits": [
+        "Two switches operate synchronously; clamping diodes return magnetizing energy to Vin."
+      ]
+    },
+    {
+      "id": "push_pull",
+      "name": "Push-Pull Converter",
+      "formula": "Vout = (D / n) * Vin",
+      "isolated": true,
+      "polarity": "configurable",
+      "vout_relation": "Vout < or > Vin",
+      "switch_voltage_stress": "2 * Vin",
+      "key_traits": [
+        "Full-wave topology (two FETs driven out of phase); output ripple frequency is 2x transformer frequency."
+      ]
+    },
+    {
+      "id": "half_bridge",
+      "name": "Half-Bridge Converter",
+      "formula": "Vout = (D / (2 * n)) * Vin",
+      "isolated": true,
+      "polarity": "configurable",
+      "vout_relation": "Vout < or > Vin",
+      "switch_voltage_stress": "Vin",
+      "key_traits": [
+        "Medium-to-high power; full-wave ripple at 2x frequency; better primary utilization than push-pull."
+      ]
+    },
+    {
+      "id": "full_bridge",
+      "name": "Full-Bridge Converter",
+      "formula": "Vout = (D / n) * Vin",
+      "isolated": true,
+      "polarity": "configurable",
+      "vout_relation": "Vout < or > Vin",
+      "switch_voltage_stress": "Vin",
+      "key_traits": [
+        "High-power topology; diagonal FET pairs driven via PWM; half the primary current of half-bridge for same power."
+      ]
+    },
+    {
+      "id": "sepic",
+      "name": "SEPIC (Single-Ended Primary Inductor Converter)",
+      "formula": "Vout = (D / (1 - D)) * Vin",
+      "isolated": false,
+      "polarity": "non_inverting",
+      "vout_relation": "Vout < or > Vin",
+      "input_current": "continuous_smooth",
+      "output_current": "discontinuous_chopped",
+      "key_traits": [
+        "Requires two inductors (or one coupled inductor) and a series coupling capacitor."
+      ]
+    },
+    {
+      "id": "cuk",
+      "name": "Cuk Chopper",
+      "formula": "Vout = -(D / (1 - D)) * Vin",
+      "isolated": false,
+      "polarity": "inverting",
+      "vout_relation": "Vout < or > Vin",
+      "input_current": "continuous_smooth",
+      "output_current": "continuous_smooth",
+      "key_traits": [
+        "Energy transferred through coupling capacitor; two inductors can be coupled for near-zero ripple."
+      ]
+    },
+    {
+      "id": "ldo",
+      "name": "Linear Low-Dropout (LDO) Regulator",
+      "formula": "Vout <= Vin - Vdropout; Pdiss = (Vin - Vout) * Iout",
+      "isolated": false,
+      "polarity": "non_inverting",
+      "input_current": "continuous_smooth",
+      "output_current": "continuous_smooth",
+      "when_to_use": "Low-noise analog/audio/RF rails and low-current digital rails after a buck pre-regulator.",
+      "pcb_layout_rules": [
+        "Check thermal dissipation Pdiss vs package RthetaJA; add copper pour + thermal vias under tab/EP.",
+        "Match output capacitor ESR requirements from datasheet (some LDOs oscillate with ultra-low ESR MLCC)."
+      ]
+    }
+  ]
+}

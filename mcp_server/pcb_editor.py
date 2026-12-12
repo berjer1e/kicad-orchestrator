@@ -2111,17 +2111,40 @@ def autoroute_pcb_nets(
     freerouting_timeout_s: int = 120,
     min_track_width_mm: float = 0.2,
     cleanup_with_astar: bool = False,
+    auto_fanout: bool = True,
 ) -> dict[str, Any]:
     """Autoroute unrouted connections using Freerouting (with DSN net-width rules) or built-in Python A*."""
     source = Path(pcb_path).expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"PCB file does not exist: {source}")
 
+    source_text = source.read_text(encoding="utf-8", errors="replace")
+    fanout_summary: dict[str, Any] | None = None
+    if auto_fanout and allow_vias and ('"In1.Cu"' in source_text or '"In2.Cu"' in source_text):
+        try:
+            fanout_res = fanout_power_vias(
+                pcb_path=str(source),
+                via_size_mm=via_size_mm,
+                via_drill_mm=via_drill_mm,
+                clearance_mm=clearance_mm,
+                output_path=output_path or str(source),
+            )
+            if fanout_res.get("status") in ("ok", "ok_staged"):
+                fanout_summary = {
+                    "added_vias": fanout_res.get("added_vias", 0),
+                    "added_segments": fanout_res.get("added_segments", 0),
+                }
+                if fanout_res.get("output_path"):
+                    source = Path(str(fanout_res["output_path"])).expanduser().resolve()
+                    source_text = source.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            fanout_summary = None
+
     effective_net_widths: dict[str, float] = {}
     try:
         import electrical_editor
 
-        board_net_names = list(_parse_net_map(source.read_text(encoding="utf-8"))[0].keys())
+        board_net_names = list(_parse_net_map(source_text)[0].keys())
         effective_net_widths.update(electrical_editor.resolve_net_widths_from_pro(str(source), board_net_names))
     except Exception:
         pass

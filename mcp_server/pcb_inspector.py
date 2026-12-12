@@ -2414,11 +2414,209 @@ def check_mechanical_fit(
             "standoff_keepouts": standoff_keepouts,
             "mezzanine_z_clearance": mezzanine_z_clearance,
             "rigid_header_alignment": rigid_headers,
+            "mezzanine_25d": _audit_mezzanine_25d(tree, footprints, mounting_holes),
         },
         "locked": layout["locked"],
         "target_locked": layout["target_locked"],
         "lock_files": layout["lock_files"],
         "lock_warning": layout["lock_warning"],
+    }
+
+
+def _audit_mezzanine_25d(
+    tree: list[Any],
+    footprints: list[dict[str, Any]],
+    mounting_holes: list[dict[str, Any]],
+    default_height_mm: float = 8.5,
+) -> dict[str, Any]:
+    """Automatic 2.5D mezzanine audit: module-vs-module F.Fab fit, under-module Z-height, and standoff support."""
+    fp_by_ref = {str(fp.get("reference", "")): fp for fp in footprints if fp.get("reference")}
+    modules: list[dict[str, Any]] = []
+    board_holes: list[tuple[str, float, float]] = [
+        (str(h.get("reference", "H")), float(h["position"]["x"]), float(h["position"]["y"]))
+        for h in mounting_holes
+        if h.get("position")
+    ]
+
+    for fp_node in _child_nodes(tree, "footprint"):
+        props: dict[str, str] = {}
+        for pnode in _child_nodes(fp_node, "property"):
+            if len(pnode) >= 3:
+                props[str(pnode[1])] = str(pnode[2])
+        ref = props.get("Reference", "")
+        if not ref or ref not in fp_by_ref:
+            continue
+        tags_n = _first_child(fp_node, "tags")
+        tags = str(tags_n[1]).lower() if tags_n and len(tags_n) >= 2 else ""
+        has_mez_prop = "Mezzanine_Height_mm" in props
+        is_mod = has_mez_prop or "mezzanine" in tags or ref.upper().startswith("MOD")
+        if not is_mod:
+            continue
+
+        at_n = _first_child(fp_node, "at")
+        fx, fy, frot = _atom_float(at_n, 1), _atom_float(at_n, 2), _atom_float(at_n, 3)
+        try:
+            z_height = float(props.get("Mezzanine_Height_mm", default_height_mm))
+        except ValueError:
+            z_height = default_height_mm
+
+        fab_xs: list[float] = []
+        fab_ys: list[float] = []
+        for gtype in ("fp_line", "fp_rect"):
+            for gnode in _child_nodes(fp_node, gtype):
+                lyr_n = _first_child(gnode, "layer")
+                lyr = str(lyr_n[1]) if lyr_n and len(lyr_n) >= 2 else ""
+                if lyr not in ("F.Fab", "User.Drawings"):
+                    continue
+                for pt_tag in ("start", "end"):
+                    pt = _first_child(gnode, pt_tag)
+                    if pt and len(pt) >= 3:
+                        gx, gy = _local_to_global(_atom_float(pt, 1), _atom_float(pt, 2), fx, fy, frot)
+                        fab_xs.append(gx)
+                        fab_ys.append(gy)
+
+        pin_xs: list[float] = []
+        pin_ys: list[float] = []
+        internal_holes: list[tuple[float, float]] = []
+        for pnode in _child_nodes(fp_node, "pad"):
+            ptype = str(pnode[2]) if len(pnode) >= 3 else ""
+            pat = _first_child(pnode, "at")
+            if not pat:
+                continue
+            gx, gy = _local_to_global(_atom_float(pat, 1), _atom_float(pat, 2), fx, fy, frot)
+            if ptype == "np_thru_hole":
+                drill_n = _first_child(pnode, "drill")
+                if drill_n and _atom_float(drill_n, 1) >= 1.8:
+                    internal_holes.append((gx, gy))
+            else:
+                pin_xs.append(gx)
+                pin_ys.append(gy)
+
+        fp_box = fp_by_ref[ref]["bbox"]
+        fab_box = (
+            {"min_x": min(fab_xs), "max_x": max(fab_xs), "min_y": min(fab_ys), "max_y": max(fab_ys)}
+            if fab_xs and fab_ys
+            else dict(fp_box)
+        )
+        pin_box = (
+            {"min_x": min(pin_xs), "max_x": max(pin_xs), "min_y": min(pin_ys), "max_y": max(pin_ys)}
+            if pin_xs and pin_ys
+            else dict(fab_box)
+        )
+
+        modules.append({
+            "reference": ref,
+            "standoff_height_mm": z_height,
+            "fab_bbox": {k: round(v, 3) for k, v in fab_box.items()},
+            "pin_bbox": {k: round(v, 3) for k, v in pin_box.items()},
+            "internal_holes": internal_holes,
+        })
+
+    module_collisions: list[dict[str, Any]] = []
+    for i in range(len(modules)):
+        for j in range(i + 1, len(modules)):
+            ma, mb = modules[i], modules[j]
+            ov, clr = _bbox_clearance(ma["fab_bbox"], mb["fab_bbox"])
+            if ov or clr < 1.0:
+                module_collisions.append({
+                    "mod_a": ma["reference"],
+                    "mod_b": mb["reference"],
+                    "overlapping": ov,
+                    "clearance_mm": round(clr, 3),
+                })
+
+    under_module_conflicts: list[dict[str, Any]] = []
+    standoff_support: list[dict[str, Any]] = []
+    mod_refs = {m["reference"] for m in modules}
+
+    for mod in modules:
+        fb = mod["fab_bbox"]
+        pb = mod["pin_bbox"]
+        z_limit = mod["standoff_height_mm"] - 1.5
+        allowed_low_smd: list[str] = []
+        conflicts: list[dict[str, Any]] = []
+
+        for fp in footprints:
+            ref = str(fp.get("reference", ""))
+            if not ref or ref in mod_refs or ref.upper().startswith(("H", "MH", "FID")):
+                continue
+            ov, _ = _bbox_clearance(fb, fp["bbox"])
+            if not ov:
+                continue
+            h = float(fp.get("estimated_height_mm", 0.0))
+            is_interactive = bool(re.match(r"^(?:SW|ENC|LED|TP|RV|VR|BTN)", ref, re.IGNORECASE))
+            if h > z_limit or is_interactive:
+                conflicts.append({
+                    "reference": ref,
+                    "estimated_height_mm": round(h, 2),
+                    "z_limit_mm": round(z_limit, 2),
+                    "reason": "interactive_under_module" if is_interactive else "height_exceeds_z_limit",
+                })
+            else:
+                allowed_low_smd.append(ref)
+
+        if conflicts:
+            under_module_conflicts.append({
+                "module": mod["reference"],
+                "z_limit_mm": round(z_limit, 2),
+                "conflicts": conflicts,
+                "allowed_low_smd_count": len(allowed_low_smd),
+            })
+
+        span_x = fb["max_x"] - fb["min_x"]
+        span_y = fb["max_y"] - fb["min_y"]
+        cantilever_left = max(0.0, pb["min_x"] - fb["min_x"])
+        cantilever_right = max(0.0, fb["max_x"] - pb["max_x"])
+        cantilever_top = max(0.0, pb["min_y"] - fb["min_y"])
+        cantilever_bot = max(0.0, fb["max_y"] - pb["max_y"])
+        max_cantilever = max(cantilever_left, cantilever_right, cantilever_top, cantilever_bot)
+
+        supporting_holes: list[str] = [f"{mod['reference']}:NPTH_{i+1}" for i in range(len(mod["internal_holes"]))]
+        for href, hx, hy in board_holes:
+            if fb["min_x"] - 3.0 <= hx <= fb["max_x"] + 3.0 and fb["min_y"] - 3.0 <= hy <= fb["max_y"] + 3.0:
+                supporting_holes.append(href)
+
+        needs_standoff = (max(span_x, span_y) >= 25.0 or max_cantilever > 12.0) and len(supporting_holes) == 0
+        suggested: list[dict[str, float]] = []
+        if needs_standoff:
+            inset = 2.5
+            if cantilever_right >= max(cantilever_left, cantilever_top, cantilever_bot):
+                suggested = [
+                    {"x": round(fb["max_x"] - inset, 2), "y": round(fb["min_y"] + inset, 2)},
+                    {"x": round(fb["max_x"] - inset, 2), "y": round(fb["max_y"] - inset, 2)},
+                ]
+            elif cantilever_left >= max(cantilever_top, cantilever_bot):
+                suggested = [
+                    {"x": round(fb["min_x"] + inset, 2), "y": round(fb["min_y"] + inset, 2)},
+                    {"x": round(fb["min_x"] + inset, 2), "y": round(fb["max_y"] - inset, 2)},
+                ]
+            elif cantilever_bot >= cantilever_top:
+                suggested = [
+                    {"x": round(fb["min_x"] + inset, 2), "y": round(fb["max_y"] - inset, 2)},
+                    {"x": round(fb["max_x"] - inset, 2), "y": round(fb["max_y"] - inset, 2)},
+                ]
+            else:
+                suggested = [
+                    {"x": round(fb["min_x"] + inset, 2), "y": round(fb["min_y"] + inset, 2)},
+                    {"x": round(fb["max_x"] - inset, 2), "y": round(fb["min_y"] + inset, 2)},
+                ]
+
+        standoff_support.append({
+            "module": mod["reference"],
+            "span_mm": [round(span_x, 2), round(span_y, 2)],
+            "max_cantilever_mm": round(max_cantilever, 2),
+            "supporting_holes": supporting_holes,
+            "needs_standoff": needs_standoff,
+            "suggested_standoffs": suggested,
+            "allowed_low_smd_under_module": allowed_low_smd,
+        })
+
+    return {
+        "module_count": len(modules),
+        "module_collisions": module_collisions,
+        "under_module_conflicts": under_module_conflicts,
+        "standoff_support": standoff_support,
+        "passed": len(module_collisions) == 0 and len(under_module_conflicts) == 0,
     }
 
 

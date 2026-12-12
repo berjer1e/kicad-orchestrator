@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "category": "pcb_dfm_and_reliability",
+  "rules": [
+    {
+      "id": "tombstoning_prevention",
+      "name": "Prevent SMD Tombstoning (Reflow Thermal Symmetry)",
+      "symptom": "Small 2-pin SMD (0402/0603/0805) stands vertically on one pad during reflow because one pad melts faster than the other.",
+      "fixes": [
+        "Use symmetric trace entry widths on both pads of 0402/0603/0805 passives.",
+        "Always enable thermal reliefs (spokes) when connecting a pad to a large copper pour/plane.",
+        "Avoid placing a via-in-pad on only one side of a 2-pin SMD."
+      ]
+    },
+    {
+      "id": "mlcc_flex_crack",
+      "name": "MLCC Orientation Parallel to Board Edge / V-Score / Stress Axis",
+      "symptom": "Ceramic capacitors crack under depaneling or mounting-screw flex and fail short.",
+      "fixes": [
+        "Orient MLCCs >= 0805 parallel to V-score lines, mouse-bites, and board edges (never perpendicular).",
+        "Keep MLCCs >= 3-5 mm away from V-score edges and M3 mounting-hole screw stress zones."
+      ]
+    },
+    {
+      "id": "trace_width_transitions",
+      "name": "Neck-Down, Widening & Teardrops",
+      "rules": [
+        "Neck-down: temporarily narrow a wide power/impedance trace (<= 3 mm stub) to enter fine-pitch QFN/TQFP or 2.54 mm header pads without violating clearance.",
+        "Widening: widen traces for high current (IPC-2221 deltaT <= 10 C, deltaU <= 0.1 V) or lower inductance on power trunks.",
+        "Teardrops: add copper fillets at pad/via-to-trace junctions to prevent drill breakout and pad lifting during rework."
+      ]
+    },
+    {
+      "id": "pad_types",
+      "types": [
+        {"name": "SMD (NSMD vs SMD mask)", "note": "Prefer Non-Solder-Mask-Defined (NSMD) pads for fine-pitch ICs/passives (better solder fillet)."},
+        {"name": "PTH (Plated Through-Hole)", "note": "High mechanical strength for connectors, audio jacks, and THT analog parts; annular ring >= 0.15 mm."},
+        {"name": "NPTH (Non-Plated Through-Hole)", "note": "Alignment pins and isolated mounting holes; keep copper >= 0.5 mm away."},
+        {"name": "Castellated Holes", "note": "Half-holes on board edge for SMD-solderable sub-modules."}
+      ]
+    },
+    {
+      "id": "via_types",
+      "types": [
+        {"name": "Through Via", "note": "Standard low-cost (JLCPCB/PCBWay): 0.6/0.3 mm (2L) or 0.45/0.20 mm (4L)."},
+        {"name": "Via Stitching / Fencing", "note": "Stitch GND planes around board perimeter and alongside RF/high-speed lines (spacing <= lambda/10)."},
+        {"name": "Thermal Via Array", "note": "0.3 mm drill vias on 1.0 mm grid under QFN/LDO exposed pad to conduct heat to GND plane."},
+        {"name": "Via-in-Pad (VIPPO)", "note": "Requires epoxy fill + copper cap (extra fab cost on standard 2L; free on some 6L+ JLCPCB); otherwise wicks solder away from SMD pads."},
+        {"name": "Tented vs Untented Via", "note": "Tent signal vias with solder mask to prevent solder bridges; leave test-point vias untented."}
+      ]
+    }
+  ]
+}

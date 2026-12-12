@@ -14,11 +14,16 @@ if str(_PACKAGE_DIR) not in sys.path:
 
 from cli_wrapper import KiCadCLI
 import electrical_editor
+import library_manager
+import manufacturing_export
+import part_lookup
 import pcb_editor
 import pcb_inspector
 import pipeline
+import placement_solver
 import project_generator
 import schematic_generator
+import spice_simulator
 
 DEFAULT_SCHEMA_DIR: Path = (
     Path.home() / ".gemini" / "antigravity" / "mcp" / "kicad-orchestrator_kicad_mcp"
@@ -157,9 +162,79 @@ def module(
     output_dir: str = "",
     kind: str = "both",
     overrides: dict[str, Any] | None = None,
+    query: str = "",
+    source: str = "",
+    project_dir: str = "",
+    lib_name: str = "Project_Local",
+    extra_dirs: list[str] | None = None,
+    spec: dict[str, Any] | None = None,
+    limit: int = 25,
+    use_cli: bool = True,
+    online: bool = True,
+    datasheet_path: str = "",
 ) -> Any:
-    """List supported hardware modules (`action='list'`) or generate `.kicad_mod`/`.kicad_sym` (`action='generate'`)."""
+    """Manage KiCad libraries, parts & datasheets: `lookup_part`, `search`, `install`, `verify`, `generate_custom`, `list`, `generate`."""
     act = action.strip().lower()
+    cli = None
+    if use_cli:
+        try:
+            cli = _get_cli()
+        except Exception:
+            cli = None
+
+    if act in ("lookup_part", "lookup", "datasheet"):
+        return part_lookup.lookup_part(
+            query=query or module_name,
+            project_dir=project_dir,
+            extra_dirs=extra_dirs,
+            online=online,
+            limit=min(limit, 20),
+            datasheet_path=datasheet_path,
+        )
+    if act == "search":
+        return library_manager.search_libraries(
+            query=query or module_name,
+            kind=kind,
+            project_dir=project_dir,
+            extra_dirs=extra_dirs,
+            limit=limit,
+        )
+    if act == "verify":
+        target = source or output_dir
+        if not target:
+            return {"status": "error", "error": "verify requires 'source' (path to .kicad_mod or .kicad_sym)."}
+        return library_manager.verify_library_asset(target, kind=kind if kind != "both" else "auto", cli=cli)
+    if act == "install":
+        if not source or not project_dir:
+            return {"status": "error", "error": "install requires both 'source' (file or URL) and 'project_dir'."}
+        return library_manager.install_library_asset(
+            source=source,
+            project_dir=project_dir,
+            lib_name=lib_name,
+            kind=kind if kind != "both" else "auto",
+            cli=cli,
+        )
+    if act == "generate_custom" or (act == "generate" and spec is not None):
+        if not spec:
+            return {"status": "error", "error": "generate_custom requires 'spec' dictionary."}
+        target_out = output_dir or project_dir
+        if not target_out:
+            return {"status": "error", "error": "generate_custom requires 'output_dir' or 'project_dir'."}
+        res = _call_generator("generate_parametric_component", spec, target_out, kind)
+        if res.get("status") == "ok" and project_dir:
+            installed: dict[str, Any] = {}
+            for k in ("footprint", "symbol"):
+                item = res.get(k)
+                if isinstance(item, dict) and item.get("file_path"):
+                    installed[k] = library_manager.install_library_asset(
+                        source=item["file_path"],
+                        project_dir=project_dir,
+                        lib_name=lib_name,
+                        kind=k,
+                        cli=cli,
+                    )
+            res["installed"] = installed
+        return res
     if act == "list":
         return _call_generator("list_supported_modules")
     if act == "generate":
@@ -182,7 +257,10 @@ def module(
             "status": "error",
             "error": f"Unsupported kind '{kind}'. Use one of: footprint, symbol, both.",
         }
-    return {"status": "error", "error": f"Unsupported module action '{action}'. Use: list, generate."}
+    return {
+        "status": "error",
+        "error": f"Unsupported module action '{action}'. Use: search, install, verify, generate_custom, list, generate.",
+    }
 
 
 @mcp.tool()
@@ -194,9 +272,29 @@ def schematic(
     nets: list[dict[str, Any]] | None = None,
     title: str = "",
     remove_references: list[str] | None = None,
+    netlist_text: str = "",
+    analysis: str = "op",
+    sources: list[str] | None = None,
+    expected_voltages: dict[str, dict[str, float]] | None = None,
+    probe_node: str = "",
 ) -> dict[str, Any]:
-    """CRUD for KiCad 10 `.kicad_sch`: `create` new schematic, `append` components/nets, or `remove` symbols by reference."""
+    """CRUD & SPICE simulation for KiCad 10 `.kicad_sch`: `create`, `append`, `remove`, or `simulate` (headless ngspice `.op`/`.ac`/`.tran`)."""
     act = action.strip().lower()
+    if act in ("simulate", "spice", "sim"):
+        cli = None
+        try:
+            cli = _get_cli()
+        except Exception:
+            cli = None
+        return spice_simulator.run_spice_simulation(
+            netlist_text=netlist_text,
+            target_path=output_path,
+            analysis=analysis,
+            sources=sources,
+            expected_voltages=expected_voltages,
+            probe_node=probe_node,
+            cli=cli,
+        )
     if act == "create":
         return schematic_generator.create_schematic(
             output_path=output_path,
@@ -247,13 +345,68 @@ def pcb_layout(
     graphics: list[dict[str, Any]] | None = None,
     output_path: str | None = None,
     dry_run: bool = False,
+    pinned_refs: list[str] | None = None,
+    target_refs: list[str] | None = None,
+    edge_margin_mm: float = 0.2,
+    min_clearance_mm: float = 0.5,
+    respect_protected_tht: bool = True,
+    drill_mm: float = 2.2,
+    keepout_dia_mm: float = 4.8,
+    positions: list[dict[str, float]] | None = None,
 ) -> dict[str, Any]:
-    """CRUD for `.kicad_pcb` layout (`read`, `footprint_info`, `add`, `update`, `remove`). Supports `anchor='center'|'origin'`, `dry_run=True` diff preview, atomic backup writes, `board_outline`, `footprint_placements`, `zones`, global `clean_silkscreen`, and `graphics`."""
+    """CRUD & safe 2.5D placement solver for `.kicad_pcb` (`read`, `footprint_info`, `add`, `update`, `remove`, `snap_edges`, `resolve_collisions`, `optimize_orientations`, `auto_place`, `add_standoffs`)."""
     act = action.strip().lower()
     if act in ("footprint_info", "inspect_footprints", "footprints_info"):
         return pcb_inspector.inspect_footprint_files(fp_paths=fp_paths or [])
     if act in ("read", "inspect", "get"):
         return pcb_inspector.inspect_pcb_layout(pcb_path=pcb_path, compact=compact)
+    if act == "add_standoffs":
+        return placement_solver.add_module_standoffs(
+            pcb_path=pcb_path,
+            target_modules=target_refs,
+            drill_mm=drill_mm,
+            keepout_dia_mm=keepout_dia_mm,
+            positions=positions,
+            dry_run=dry_run,
+            output_path=output_path,
+        )
+    if act == "snap_edges":
+        return placement_solver.snap_edge_connectors(
+            pcb_path=pcb_path,
+            edge_margin_mm=edge_margin_mm,
+            pinned_refs=pinned_refs,
+            target_refs=target_refs,
+            respect_protected_tht=respect_protected_tht,
+            dry_run=dry_run,
+            output_path=output_path,
+        )
+    if act == "resolve_collisions":
+        return placement_solver.resolve_collisions(
+            pcb_path=pcb_path,
+            min_clearance_mm=min_clearance_mm,
+            pinned_refs=pinned_refs,
+            respect_protected_tht=respect_protected_tht,
+            dry_run=dry_run,
+            output_path=output_path,
+        )
+    if act == "optimize_orientations":
+        return placement_solver.optimize_orientations(
+            pcb_path=pcb_path,
+            pinned_refs=pinned_refs,
+            respect_protected_tht=respect_protected_tht,
+            dry_run=dry_run,
+            output_path=output_path,
+        )
+    if act == "auto_place":
+        return placement_solver.auto_place_pcb(
+            pcb_path=pcb_path,
+            edge_margin_mm=edge_margin_mm,
+            min_clearance_mm=min_clearance_mm,
+            pinned_refs=pinned_refs,
+            respect_protected_tht=respect_protected_tht,
+            dry_run=dry_run,
+            output_path=output_path,
+        )
     if act == "add":
         return pcb_editor.add_footprints_to_pcb(
             pcb_path=pcb_path,
@@ -276,7 +429,10 @@ def pcb_layout(
             clear_graphics_layers=clear_graphics_layers,
             dry_run=dry_run,
         )
-    return {"status": "error", "error": f"Unsupported pcb_layout action '{action}'. Use: read, footprint_info, add, update, remove."}
+    return {
+        "status": "error",
+        "error": f"Unsupported pcb_layout action '{action}'. Use: read, footprint_info, add, update, remove, snap_edges, resolve_collisions, optimize_orientations, auto_place.",
+    }
 
 
 @mcp.tool()
@@ -295,9 +451,21 @@ def pcb_nets(
     patterns: list[dict[str, str]] | None = None,
     custom_rules: list[dict[str, Any]] | None = None,
     min_track_width_mm: float = 0.2,
+    sch_path: str = "",
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Manage PCB nets & netclasses: `create_manifest`, `declare`, `assign`, `apply`, or `set_netclasses` (`standard_2layer`|`dense_smd`|`high_current`|`jlcpcb_4layer` + optional `.kicad_dru` `custom_rules`)."""
+    """Manage PCB nets & netclasses: `create_manifest`, `declare`, `assign`, `apply`, `sync_from_schematic`, or `set_netclasses` (`standard_2layer`|`dense_smd`|`high_current`|`jlcpcb_2layer`|`jlcpcb_4layer`|`pcbway_2layer`|`pcbway_4layer`)."""
     act = action.strip().lower()
+    if act in ("sync_from_schematic", "sync_sch"):
+        return electrical_editor.sync_pcb_from_schematic(
+            pcb_path=pcb_path,
+            sch_path=sch_path,
+            output_path=output_path,
+            cli=_get_cli() if not netlist_path else None,
+            netlist_file=netlist_path,
+            strict=strict,
+            dry_run=dry_run,
+        )
     if act in ("set_netclasses", "netclasses"):
         return electrical_editor.set_netclasses(
             pcb_path=pcb_path,
@@ -363,6 +531,7 @@ def pcb_traces(
     freerouting_jar: str | None = None,
     freerouting_timeout_s: int = 120,
     cleanup_with_astar: bool = False,
+    auto_fanout: bool = True,
     force_when_locked: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -424,6 +593,7 @@ def pcb_traces(
             freerouting_timeout_s=freerouting_timeout_s,
             min_track_width_mm=min_width_mm,
             cleanup_with_astar=cleanup_with_astar,
+            auto_fanout=auto_fanout,
         )
     if act in ("refill_zones", "refill"):
         return _get_cli().refill_pcb_zones(
@@ -502,9 +672,70 @@ def pcb_audit(
             standoff_height_mm=standoff_height_mm,
             mezzanine_modules=mezzanine_modules,
         )
+        next_actions: list[dict[str, Any]] = []
+        if unrouted.get("completely_unrouted_count", 0) > 0:
+            next_actions.append({
+                "tool": "pcb_traces",
+                "action": "autoroute",
+                "router": "auto",
+                "auto_fanout": True,
+                "reason": f"{unrouted['completely_unrouted_count']} completely unrouted pad(s).",
+            })
+        if unrouted.get("zone_only_count", 0) > 0:
+            next_actions.append({
+                "tool": "pcb_traces",
+                "action": "refill_zones",
+                "reason": f"{unrouted['zone_only_count']} zone-only pad(s) need copper pour refill.",
+            })
+        vdrop_nets = sorted({
+            str(r.get("net"))
+            for r in (traces.get("power_net_analysis") or [])
+            if r.get("net") and not r.get("voltage_drop_passed", True)
+        })
+        under_nets = sorted({
+            str(r.get("net"))
+            for r in (traces.get("power_net_analysis") or [])
+            if r.get("net") and not r.get("width_passed", True)
+        })
+        widen_nets = sorted(set(vdrop_nets) | set(under_nets))
+        if widen_nets:
+            next_actions.append({
+                "tool": "pcb_traces",
+                "action": "widen",
+                "nets": widen_nets,
+                "reason": f"Trace width or voltage-drop violation on net(s): {', '.join(widen_nets)}.",
+            })
+        if mech.get("courtyard_collisions"):
+            next_actions.append({
+                "tool": "pcb_layout",
+                "action": "resolve_collisions",
+                "reason": f"{len(mech['courtyard_collisions'])} courtyard collision(s).",
+            })
+        edge_failed = [e.get("reference") for e in (mech.get("edge_interface_orientation_audit") or []) if not e.get("passed", True)]
+        if edge_failed:
+            next_actions.append({
+                "tool": "pcb_layout",
+                "action": "snap_edges",
+                "target_refs": edge_failed,
+                "reason": f"Edge interface orientation failed for: {', '.join(str(r) for r in edge_failed)}.",
+            })
+        mez_25d = (mech.get("mezzanine_and_standoff_audit") or {}).get("mezzanine_25d") or {}
+        cantilever = [
+            m.get("module")
+            for m in (mez_25d.get("standoff_support") or [])
+            if m.get("needs_standoff")
+        ]
+        if cantilever:
+            next_actions.append({
+                "tool": "pcb_layout",
+                "action": "add_standoffs",
+                "target_refs": cantilever,
+                "reason": f"Add M2.5/M3 mounting holes/standoffs under cantilevered module(s): {', '.join(str(r) for r in cantilever)}.",
+            })
         return {
             "status": "ok",
             "passed": bool(unrouted.get("passed") and traces.get("passed") and mech.get("passed")),
+            "next_actions": next_actions,
             "ratsnest": ratsnest,
             "unrouted_pads": unrouted,
             "traces": traces,
@@ -562,11 +793,31 @@ def run_validations(
     compact: bool = True,
     errors_only: bool = False,
     pcb_path: str = "",
+    netlist_text: str = "",
+    analysis: str = "op",
+    sources: list[str] | None = None,
+    expected_voltages: dict[str, dict[str, float]] | None = None,
+    probe_node: str = "",
 ) -> dict[str, Any]:
-    """Run KiCad DRC, ERC, footprint/symbol SVG validation, lock check, or CLI version lookup."""
-    cli = _get_cli()
+    """Run KiCad DRC, ERC, headless SPICE (`spice`), footprint/symbol SVG validation, lock check, or CLI version lookup."""
     kind = validation_type.strip().lower()
     resolved_target = target_path.strip() or pcb_path.strip()
+    if kind in ("spice", "sim", "simulate"):
+        cli_opt = None
+        try:
+            cli_opt = _get_cli()
+        except Exception:
+            cli_opt = None
+        return spice_simulator.run_spice_simulation(
+            netlist_text=netlist_text,
+            target_path=resolved_target,
+            analysis=analysis,
+            sources=sources,
+            expected_voltages=expected_voltages,
+            probe_node=probe_node,
+            cli=cli_opt,
+        )
+    cli = _get_cli()
     if kind == "version":
         return {"status": "ok", "kicad_version": cli.get_version()}
     if not resolved_target:
@@ -652,9 +903,14 @@ def export_project(
             quality=quality,
             refill_zones=refill_zones,
         )
+    if kind in ("jlcpcb_bom_cpl", "bom_cpl", "jlcpcb"):
+        return manufacturing_export.export_jlcpcb_bom_cpl(
+            pcb_path=target_path,
+            output_dir=output_path,
+        )
     return {
         "status": "error",
-        "error": f"Unsupported export_type '{export_type}'. Use one of: gerbers, drill, step, sch_pdf, pcb_svg, 3d.",
+        "error": f"Unsupported export_type '{export_type}'. Use one of: gerbers, drill, step, sch_pdf, pcb_svg, 3d, jlcpcb_bom_cpl.",
     }
 
 

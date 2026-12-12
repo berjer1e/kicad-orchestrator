@@ -200,15 +200,127 @@ def _label(name: str, x: float, y: float, angle: int = 0) -> str:
     )
 
 
+def _extract_balanced_symbol_block(text: str, sym_name: str) -> str | None:
+    """Extract a top-level `(symbol "<sym_name>" ...)` S-expression block from a `.kicad_sym` file."""
+    target = f'(symbol "{sym_name}"'
+    pos = text.find(target)
+    if pos == -1:
+        return None
+    depth = 0
+    quoted = False
+    escaped = False
+    n = len(text)
+    for j in range(pos, n):
+        ch = text[j]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quoted = False
+        elif ch == '"':
+            quoted = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[pos : j + 1]
+    return None
+
+
+def _parse_symbol_pins(sym_block: str) -> dict[str, tuple[float, float, int]]:
+    """Parse `{pin_number: (local_x, local_y, angle)}` from a KiCad `.kicad_sym` symbol block."""
+    pins: dict[str, tuple[float, float, int]] = {}
+    pin_re = re.compile(
+        r'\(pin\s+[a-z_]+\s+[a-z_]+\s+[\s\S]*?\(at\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\)[\s\S]*?\(number\s+"([^"]+)"',
+        re.IGNORECASE,
+    )
+    for m in pin_re.finditer(sym_block):
+        lx, ly, ang, num = float(m.group(1)), float(m.group(2)), int(round(float(m.group(3)))) % 360, m.group(4)
+        pins[num] = (lx, ly, ang)
+    return pins
+
+
+def _load_kicad_lib_symbol(
+    lib_id: str,
+    project_dir: Path | None = None,
+) -> tuple[str, dict[str, tuple[float, float, int]]] | None:
+    """Load and adapt a real KiCad `.kicad_sym` symbol for embedding in `(lib_symbols ...)`."""
+    if ":" not in lib_id:
+        return None
+    lib_name, sym_name = lib_id.split(":", 1)
+    if not lib_name or not sym_name or lib_name == "Orchestrator":
+        return None
+
+    try:
+        try:
+            import library_manager
+        except ImportError:
+            from . import library_manager
+        locations = library_manager._collect_library_locations("symbol", str(project_dir) if project_dir else "")
+    except Exception:
+        return None
+
+    sym_file: Path | None = None
+    for lname, lpath, _src in locations:
+        if lname == lib_name and lpath.is_file():
+            sym_file = lpath
+            break
+    if sym_file is None:
+        return None
+
+    text = sym_file.read_text(encoding="utf-8", errors="replace")
+    raw_block = _extract_balanced_symbol_block(text, sym_name)
+    if not raw_block:
+        return None
+
+    # Resolve single-level `(extends "Parent")` symbols when needed
+    ext_m = re.search(r'\(extends\s+"([^"]+)"\)', raw_block)
+    if ext_m:
+        parent_name = ext_m.group(1)
+        parent_block = _extract_balanced_symbol_block(text, parent_name)
+        if not parent_block:
+            return None
+        raw_block = parent_block.replace(f'(symbol "{parent_name}"', f'(symbol "{sym_name}"', 1)
+        raw_block = raw_block.replace(f'(symbol "{parent_name}_', f'(symbol "{sym_name}_')
+
+    pins = _parse_symbol_pins(raw_block)
+    if not pins:
+        return None
+
+    adapted = raw_block.replace(f'(symbol "{sym_name}"', f'(symbol "{_esc(lib_id)}"', 1)
+    indented = "\n".join("\t\t" + ln if ln.strip() else ln for ln in adapted.splitlines())
+    return indented, pins
+
+
 def _compute_pin_sheet_endpoints(
     components: list[dict[str, Any]],
     comp_xy: dict[str, tuple[float, float]],
-) -> dict[tuple[str, str], tuple[float, float, float, int]]:
-    """Compute exact sheet `(pin_x, pin_y, stub_end_x, label_angle)` accounting for KiCad's inverted sheet Y-axis."""
-    endpoints: dict[tuple[str, str], tuple[float, float, float, int]] = {}
+    real_symbol_pins: dict[str, dict[str, tuple[float, float, int]]] | None = None,
+) -> dict[tuple[str, str], tuple[float, float, float, float, int]]:
+    """Compute exact sheet `(pin_x, pin_y, stub_end_x, stub_end_y, label_angle)` accounting for KiCad's inverted sheet Y-axis."""
+    endpoints: dict[tuple[str, str], tuple[float, float, float, float, int]] = {}
+    real_map = real_symbol_pins or {}
     for component in components:
         ref = str(component["reference"])
         x, y = comp_xy[ref]
+        if ref in real_map:
+            for num, (lx, ly, ang) in real_map[ref].items():
+                px = round(float(x) + lx, 4)
+                py = round(float(y) - ly, 4)
+                if ang == 0:
+                    sx, sy, lang = round(px - 5.08, 4), py, 180
+                elif ang == 180:
+                    sx, sy, lang = round(px + 5.08, 4), py, 0
+                elif ang == 90:
+                    sx, sy, lang = px, round(py + 5.08, 4), 270
+                else:
+                    sx, sy, lang = px, round(py - 5.08, 4), 90
+                endpoints[(ref, str(num))] = (px, py, sx, sy, lang)
+            continue
+
         pins = component["pins"]
         left = [pin for index, pin in enumerate(pins) if index % 2 == 0]
         right = [pin for index, pin in enumerate(pins) if index % 2 == 1]
@@ -216,12 +328,12 @@ def _compute_pin_sheet_endpoints(
             sym_y = (len(left) - 1 - index) * 2.54
             px = round(float(x) - 12.7, 4)
             py = round(float(y) - sym_y, 4)
-            endpoints[(ref, str(pin["number"]))] = (px, py, round(px - 5.08, 4), 180)
+            endpoints[(ref, str(pin["number"]))] = (px, py, round(px - 5.08, 4), py, 180)
         for index, pin in enumerate(right):
             sym_y = (len(right) - 1 - index) * 2.54
             px = round(float(x) + 12.7, 4)
             py = round(float(y) - sym_y, 4)
-            endpoints[(ref, str(pin["number"]))] = (px, py, round(px + 5.08, 4), 0)
+            endpoints[(ref, str(pin["number"]))] = (px, py, round(px + 5.08, 4), py, 0)
     return endpoints
 
 
@@ -292,27 +404,38 @@ def create_schematic(
     if len(component_by_ref) != len(components):
         raise ValueError("Component references must be unique.")
 
+    destination = Path(output_path).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
     definitions: dict[str, str] = {}
     lib_ids: dict[str, str] = {}
     pin_uuids: dict[str, dict[str, str]] = {}
+    real_symbol_pins: dict[str, dict[str, tuple[float, float, int]]] = {}
+    embedded_real_symbols: list[str] = []
+
     for component in components:
         reference = str(component["reference"])
+        lib_id = str(component.get("lib_id", f"Orchestrator:{reference}"))
+        lib_ids[reference] = lib_id
+
+        loaded_real = _load_kicad_lib_symbol(lib_id, project_dir=destination.parent)
+        if loaded_real is not None:
+            sym_block, sym_pins = loaded_real
+            definitions.setdefault(lib_id, sym_block)
+            real_symbol_pins[reference] = sym_pins
+            embedded_real_symbols.append(lib_id)
+            if not component.get("pins"):
+                component["pins"] = [{"number": n, "name": n} for n in sorted(sym_pins)]
+
         pins = component.get("pins", [])
         if not pins:
             raise ValueError(f"Component {reference} has no pins.")
         numbers = [str(pin["number"]) for pin in pins]
         if len(set(numbers)) != len(numbers):
             raise ValueError(f"Component {reference} has duplicate pin numbers.")
-        lib_id = str(component.get("lib_id", f"Orchestrator:{reference}"))
-        lib_ids[reference] = lib_id
-        definitions.setdefault(
-            lib_id,
-            _symbol_definition(lib_id, str(component.get("value", reference)), pins),
-        )
+        if lib_id not in definitions:
+            definitions[lib_id] = _symbol_definition(lib_id, str(component.get("value", reference)), pins)
         pin_uuids[reference] = {number: _uid() for number in numbers}
-
-    destination = Path(output_path).expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
 
     start_y = 38.1
     if append and destination.is_file():
@@ -322,7 +445,7 @@ def create_schematic(
             start_y = _snap(max(ys_found) + 30.48)
 
     comp_xy = _auto_place_components(components, start_y=start_y)
-    endpoints = _compute_pin_sheet_endpoints(components, comp_xy)
+    endpoints = _compute_pin_sheet_endpoints(components, comp_xy, real_symbol_pins=real_symbol_pins)
 
     paper = "A3" if len(components) > 12 else "A4"
     project_uuid = _uid()
@@ -366,13 +489,13 @@ def create_schematic(
             key = (str(connection["reference"]), str(connection["pad"]))
             if key not in endpoints:
                 raise ValueError(f"Net {name!r} references unknown pin {key[0]}:{key[1]}.")
-            px, py, sx_end, lbl_ang = endpoints[key]
+            px, py, sx_end, sy_end, lbl_ang = endpoints[key]
             lines.append(
-                f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(py)})\n'
+                f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(sy_end)})\n'
                 '\t\t)\n\t\t(stroke (width 0) (type default))\n'
                 f'\t\t(uuid "{_uid()}")\n\t)'
             )
-            lines.append(_label(name, sx_end, py, angle=lbl_ang))
+            lines.append(_label(name, sx_end, sy_end, angle=lbl_ang))
     lines.extend(["\t(sheet_instances", '\t\t(path "/"', '\t\t\t(page "1")', "\t\t)", "\t)", "\t(embedded_fonts no)", ")"])
 
     if append and destination.is_file():
@@ -403,13 +526,13 @@ def create_schematic(
                 key = (str(connection["reference"]), str(connection["pad"]))
                 if key not in endpoints:
                     continue
-                px, py, sx_end, lbl_ang = endpoints[key]
+                px, py, sx_end, sy_end, lbl_ang = endpoints[key]
                 new_wires.append(
-                    f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(py)})\n'
+                    f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(sy_end)})\n'
                     '\t\t)\n\t\t(stroke (width 0) (type default))\n'
                     f'\t\t(uuid "{_uid()}")\n\t)'
                 )
-                new_wires.append(_label(name, sx_end, py, angle=lbl_ang))
+                new_wires.append(_label(name, sx_end, sy_end, angle=lbl_ang))
 
         updated = existing
         removed_refs: list[str] = []

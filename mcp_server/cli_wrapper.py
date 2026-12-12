@@ -657,6 +657,22 @@ class KiCadCLI:
         result = self._export_to_file(["sch", "export", "pdf"], schematic, output_path)
         return _attach_lock_info(result, schematic)
 
+    def export_sch_netlist(
+        self,
+        sch_path: str,
+        output_path: str,
+        fmt: str = "kicadsexpr",
+    ) -> dict[str, Any]:
+        """Export a KiCad S-expression netlist (`.net`) from a `.kicad_sch` schematic."""
+        schematic = _require_existing_path(sch_path, "Schematic file")
+        result = self._export_to_file(
+            ["sch", "export", "netlist"],
+            schematic,
+            output_path,
+            extra_args=["--format", fmt],
+        )
+        return _attach_lock_info(result, schematic)
+
     def export_pcb_svg(
         self,
         pcb_path: str,
@@ -833,11 +849,32 @@ class KiCadCLI:
         out_violations = self._filter_violations(violations, compact=compact, errors_only=errors_only)
         out_parity = self._filter_violations(parity, compact=compact, errors_only=errors_only)
         out_unconnected = unconnected[:25] if compact else unconnected
+        sev_counts = _count_severities(violations)
+        drc_errors = int(sev_counts.get("error", 0))
+        drc_warnings = int(sev_counts.get("warning", 0))
+        parity_errors = sum(1 for item in parity if str(item.get("severity", "")).lower() == "error")
+        blocking_errors = drc_errors + len(unconnected) + parity_errors
+        verdict = (
+            "PASS"
+            if blocking_errors == 0 and drc_warnings == 0 and not parity
+            else ("PASS_WITH_WARNINGS" if blocking_errors == 0 else "FAIL")
+        )
+        next_actions: list[dict[str, Any]] = []
+        if unconnected:
+            next_actions.append({"tool": "pcb_traces", "action": "refill_zones", "reason": f"{len(unconnected)} unconnected item(s); refill zones or autoroute remaining nets."})
+        if parity_errors > 0:
+            next_actions.append({"tool": "pcb_nets", "action": "sync_from_schematic", "reason": f"{parity_errors} schematic parity error(s) detected."})
+        if drc_errors > 0:
+            next_actions.append({"tool": "pcb_audit", "check": "all", "reason": f"{drc_errors} blocking DRC error(s); inspect clearances/widths and fix root cause."})
+
         result: dict[str, Any] = {
             "status": "ok",
             "compact": compact,
             "errors_only": errors_only,
             "passed": not violations and not unconnected and not parity,
+            "verdict": verdict,
+            "error_count": drc_errors,
+            "warning_count": drc_warnings,
             "kicad_version": report.get("kicad_version", ""),
             "source": report.get("source", str(board)),
             "coordinate_units": report.get("coordinate_units", "mm"),
@@ -847,7 +884,8 @@ class KiCadCLI:
             "violation_count": len(violations),
             "unconnected_count": len(unconnected),
             "schematic_parity_count": len(parity),
-            "severity_counts": _count_severities(violations),
+            "severity_counts": sev_counts,
+            "next_actions": next_actions,
             "violations": out_violations,
             "unconnected_items": out_unconnected,
             "schematic_parity": out_parity,
