@@ -66,19 +66,25 @@ $createdSession = $false
 try {
     Write-Step "2/5 Allocating Colab GPU (order: $($GpuOrder -join ' -> '))"
     foreach ($gpu in $GpuOrder) {
-        Write-Host "  Trying GPU '$gpu'..." -ForegroundColor Yellow
-        $createOut = (& wsl -d Ubuntu -e bash -lc "colab new -s '$Session' --gpu '$gpu'" 2>&1)
+        Write-Host "  Trying GPU '$gpu' (timeout 60s)..." -ForegroundColor Yellow
+        $createLines = New-Object System.Collections.Generic.List[string]
+        & wsl -d Ubuntu -e bash -lc "timeout 60 colab new -s '$Session' --gpu '$gpu'" 2>&1 |
+            ForEach-Object {
+                $line = "$_"
+                $createLines.Add($line)
+                Write-Host "    $line"
+            }
         $rc = $LASTEXITCODE
-        $createOut | ForEach-Object { Write-Host "    $_" }
         if ($rc -eq 0) {
             $allocatedGpu = $gpu
             $createdSession = $true
             Write-Host "  [OK] Allocated $gpu for session '$Session'" -ForegroundColor Green
             break
         }
-        $joined = $createOut -join " "
-        if ($joined -match "503|capacity|unavailable") {
-            Write-Host "  [WARN] $gpu unavailable (HTTP 503), trying next GPU..." -ForegroundColor Yellow
+        $joined = $createLines -join " "
+        if ($rc -eq 124 -or $joined -match "503|capacity|unavailable") {
+            Write-Host "  [WARN] $gpu unavailable/timed out, cleaning up & trying next GPU..." -ForegroundColor Yellow
+            & wsl -d Ubuntu -e bash -lc "colab stop -s '$Session' >/dev/null 2>&1 || true"
             continue
         }
         throw "Unexpected error allocating $gpu (exit $rc): $joined"
