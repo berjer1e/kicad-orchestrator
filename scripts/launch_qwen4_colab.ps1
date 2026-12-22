@@ -9,7 +9,8 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $remotePyWin = Join-Path $scriptDir "colab_qwen4_remote.py"
 $opencodeJson = Join-Path $env:USERPROFILE ".config\opencode\opencode.json"
 
-$remotePyWsl = (& wsl -d Ubuntu wslpath -u "$remotePyWin").Trim()
+$remotePyFwd = $remotePyWin -replace '\\', '/'
+$remotePyWsl = (& wsl -d Ubuntu -e wslpath -u "$remotePyFwd").Trim()
 if (-not $remotePyWsl) {
     throw "Failed to translate path to WSL: $remotePyWin"
 }
