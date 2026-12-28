@@ -2326,7 +2326,12 @@ def check_mechanical_fit(
             vx, vy = 0.0, 0.0
             if ref in fp_edge_marker_global:
                 mx, my = fp_edge_marker_global[ref]
-                vx, vy = mx - bx_mid, my - by_mid
+                if fp_pads:
+                    px_avg = sum(p["x"] for p in fp_pads) / len(fp_pads)
+                    py_avg = sum(p["y"] for p in fp_pads) / len(fp_pads)
+                    vx, vy = mx - px_avg, my - py_avg
+                else:
+                    vx, vy = mx - bx_mid, my - by_mid
             elif fp_pads:
                 px_avg = sum(p["x"] for p in fp_pads) / len(fp_pads)
                 py_avg = sum(p["y"] for p in fp_pads) / len(fp_pads)

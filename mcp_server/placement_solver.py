@@ -127,9 +127,9 @@ def snap_edge_connectors(
         nearest_edge = str(item.get("nearest_edge", "bottom"))
         out_x, out_y = outward_map.get(nearest_edge, (0.0, 1.0))
 
-        # Estimate current facing vector from audit metadata or bbox-vs-origin
-        face_x = float(item.get("facing_vector", [0.0, 0.0])[0]) if isinstance(item.get("facing_vector"), (list, tuple)) and len(item["facing_vector"]) >= 2 else 0.0
-        face_y = float(item.get("facing_vector", [0.0, 0.0])[1]) if isinstance(item.get("facing_vector"), (list, tuple)) and len(item["facing_vector"]) >= 2 else 0.0
+        fv = item.get("face_vector") or item.get("facing_vector")
+        face_x = float(fv[0]) if isinstance(fv, (list, tuple)) and len(fv) >= 2 else 0.0
+        face_y = float(fv[1]) if isinstance(fv, (list, tuple)) and len(fv) >= 2 else 0.0
         if math.hypot(face_x, face_y) < 1e-6:
             cx = (box["min_x"] + box["max_x"]) * 0.5
             cy = (box["min_y"] + box["max_y"]) * 0.5
