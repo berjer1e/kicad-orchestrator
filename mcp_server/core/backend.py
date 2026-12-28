@@ -168,19 +168,37 @@ class KiCadIPCBackend:
 
     def _extract_open_doc_paths(self, client: Any) -> list[str]:
         docs: list[str] = []
+        raw_docs: list[Any] = []
         try:
-            for doc in client.get_open_documents() or []:
-                path_val = (
-                    getattr(doc, "board_filename", None)
-                    or getattr(doc, "filename", None)
-                    or getattr(doc, "path", None)
-                    or (doc.get("path") if isinstance(doc, dict) else None)
-                    or str(doc)
-                )
+            kipy_types = importlib.import_module("kipy.proto.common.types")
+            doc_type = kipy_types.DocumentType.DOCTYPE_PCB
+            raw_docs = list(client.get_open_documents(doc_type) or [])
+        except TypeError:
+            try:
+                raw_docs = list(client.get_open_documents() or [])
+            except Exception:
+                return docs
+        except Exception:
+            try:
+                raw_docs = list(client.get_open_documents() or [])
+            except Exception:
+                return docs
+
+        for doc in raw_docs:
+            if isinstance(doc, dict):
+                path_val = doc.get("path") or doc.get("board_filename")
                 if path_val:
                     docs.append(str(path_val))
-        except Exception:
-            pass
+                continue
+            fname = getattr(doc, "board_filename", None) or getattr(doc, "filename", None)
+            proj = getattr(doc, "project", None)
+            proj_path = getattr(proj, "path", None) if proj is not None else None
+            if proj_path and fname and not Path(str(fname)).is_absolute():
+                docs.append(str(Path(str(proj_path)) / str(fname)))
+            elif fname:
+                docs.append(str(fname))
+            elif getattr(doc, "path", None):
+                docs.append(str(getattr(doc, "path")))
         return docs
 
     def is_board_open_in_gui(self, pcb_path: str) -> tuple[bool, Any | None, list[str]]:
