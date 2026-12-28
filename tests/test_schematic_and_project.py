@@ -63,9 +63,18 @@ class TestProjectAndSchematicEdgeCases(unittest.TestCase):
             self.assertTrue(dup.get("existing_files"))
 
             bad_layers = project_generator.create_kicad_project(
-                str(Path(tmp) / "b6"), "Board6L", 80.0, 60.0, layers=6, overwrite=True
+                str(Path(tmp) / "b3"), "Board3L", 80.0, 60.0, layers=3, overwrite=True
             )
             self.assertEqual(bad_layers["status"], "error")
+
+            p6 = project_generator.create_kicad_project(
+                str(Path(tmp) / "b6"), "Board6L", 80.0, 60.0, layers=6, overwrite=True
+            )
+            self.assertEqual(p6["status"], "ok")
+            self.assertEqual(p6["board"]["layers"], 6)
+            pcb6_text = Path(p6["files"][0]).read_text(encoding="utf-8")
+            self.assertIn('"In4.Cu"', pcb6_text)
+            self.assertTrue(_balanced_sexpr(pcb6_text))
 
             p4 = project_generator.create_kicad_project(
                 str(Path(tmp) / "b4"), "Board4L", 100.0, 80.0, layers=4, overwrite=True

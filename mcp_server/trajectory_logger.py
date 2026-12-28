@@ -1,4 +1,4 @@
-"""Opt-in JSONL trajectory logger (`state_before -> tool_call -> state_after -> reward_delta`) for RL/SFT."""
+"""Opt-in JSONL trajectory logger (`state_before -> tool_call -> state_after -> reward_delta`) backed by RuleEngine."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    import pcb_inspector
+    from core.rule_engine import collect_compact_metrics, compute_reward_delta as _rule_reward_delta
 except ImportError:
-    from . import pcb_inspector
+    from .core.rule_engine import collect_compact_metrics, compute_reward_delta as _rule_reward_delta
 
 
 def is_trajectory_recording_enabled(explicit_flag: bool = False) -> bool:
@@ -21,42 +21,22 @@ def is_trajectory_recording_enabled(explicit_flag: bool = False) -> bool:
     return os.environ.get("KICAD_MCP_TRAJECTORY_LOG", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def collect_compact_pcb_metrics(pcb_path: str) -> dict[str, Any] | None:
-    """Collect a small deterministic scalar metric vector for a `.kicad_pcb` file."""
-    p = Path(pcb_path).expanduser()
-    if not p.is_file() or p.suffix != ".kicad_pcb":
-        return None
-    try:
-        mech = pcb_inspector.check_mechanical_fit(str(p))
-        unrouted = pcb_inspector.find_unrouted_pads(str(p))
-        ratsnest = pcb_inspector.analyze_ratsnest(str(p))
-    except Exception:
-        return None
-
-    edge_items = mech.get("edge_interface_orientation_audit") or []
-    return {
-        "unrouted_pads": int(unrouted.get("completely_unrouted_count", 0)),
-        "zone_only_pads": int(unrouted.get("zone_only_count", 0)),
-        "courtyard_collisions": len(mech.get("courtyard_collisions") or []),
-        "edge_interfaces_failed": sum(1 for item in edge_items if not item.get("passed", True)),
-        "ratsnest_hpwl_mm": round(float(ratsnest.get("total_hpwl_mm", 0.0)), 2),
-    }
+def collect_compact_pcb_metrics(
+    pcb_path: str,
+    include_drc: bool = False,
+    cli: Any | None = None,
+) -> dict[str, Any] | None:
+    """Collect a unified scalar metric vector (including power, critical nets, keepouts, return paths, and optional DRC)."""
+    metrics = collect_compact_metrics(pcb_path, include_drc=include_drc, cli=cli)
+    return metrics.model_dump() if metrics is not None else None
 
 
 def compute_reward_delta(
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
 ) -> float:
-    """Compute a deterministic scalar reward delta from before/after PCB metrics (positive = improvement)."""
-    if not before or not after:
-        return 0.0
-    delta = 0.0
-    delta += 5.0 * (before.get("courtyard_collisions", 0) - after.get("courtyard_collisions", 0))
-    delta += 4.0 * (before.get("edge_interfaces_failed", 0) - after.get("edge_interfaces_failed", 0))
-    delta += 3.0 * (before.get("unrouted_pads", 0) - after.get("unrouted_pads", 0))
-    delta += 1.0 * (before.get("zone_only_pads", 0) - after.get("zone_only_pads", 0))
-    delta += 0.02 * (before.get("ratsnest_hpwl_mm", 0.0) - after.get("ratsnest_hpwl_mm", 0.0))
-    return round(delta, 4)
+    """Compute anti-reward-hacking scalar RL reward delta (positive = genuine engineering improvement)."""
+    return _rule_reward_delta(before, after)
 
 
 def append_trajectory_record(

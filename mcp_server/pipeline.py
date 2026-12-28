@@ -83,8 +83,10 @@ def run_electrical_pipeline(
     create_if_missing: bool = True,
     width_mm: float = 100.0,
     height_mm: float = 80.0,
+    sch_path: str | None = None,
+    auto_place: bool = False,
 ) -> dict[str, Any]:
-    """Run project initialization (if missing), lock check, netlist application, A* autorouting, refill, and DRC."""
+    """Run project initialization, optional schematic sync/auto_place, netlist, routing, refill, inspection, and DRC."""
     source = Path(pcb_path).expanduser().resolve()
     phases: list[dict[str, Any]] = []
     if not source.is_file():
@@ -120,6 +122,47 @@ def run_electrical_pipeline(
         output_path = str(source.with_name(f"{source.stem}_pipeline{source.suffix}"))
 
     current_path = output_path or str(source)
+    if sch_path:
+        synced = _phase(
+            phases,
+            "sync_schematic",
+            lambda: electrical_editor.sync_pcb_from_schematic(
+                pcb_path=str(source),
+                sch_path=sch_path,
+                output_path=current_path,
+                place_missing_footprints=True,
+            ),
+        )
+        if synced.get("status") == "error":
+            return {
+                "status": "error",
+                "phases": phases,
+                "netlist": None,
+                "missing_assignments": [],
+                "inspection_failures": [],
+            }
+        current_path = str(synced.get("saved_path", current_path))
+
+    if auto_place:
+        try:
+            import placement_solver
+        except ImportError:
+            from . import placement_solver
+        placed = _phase(
+            phases,
+            "auto_place",
+            lambda: placement_solver.auto_place_pcb(pcb_path=current_path, output_path=current_path),
+        )
+        if placed.get("status") == "error":
+            return {
+                "status": "error",
+                "phases": phases,
+                "netlist": None,
+                "missing_assignments": [],
+                "inspection_failures": [],
+            }
+        current_path = str(placed.get("pcb_path", current_path))
+
     if netlist_path:
         netlist_file = Path(netlist_path).expanduser().resolve()
         payload = json.loads(netlist_file.read_text(encoding="utf-8"))

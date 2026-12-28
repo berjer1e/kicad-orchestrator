@@ -100,6 +100,7 @@ def _pin_sexpr(pin: PinSpec, x: float, y: float, angle: int, length: float = 2.5
 def build_symbol_sexpr(
     spec: ModuleSpec,
     footprint_ref: str | None = None,
+    sim_properties: dict[str, str] | None = None,
 ) -> str:
     """Build a complete KiCad 10 `.kicad_sym` library S-expression string."""
     fp_ref = footprint_ref if footprint_ref is not None else f"Custom_Modules:{spec.name}"
@@ -142,6 +143,11 @@ def build_symbol_sexpr(
         _sym_property("Description", spec.description, 0.0, 0.0, hide=True),
         _sym_property("ki_keywords", spec.tags, 0.0, 0.0, hide=True),
         _sym_property("ki_fp_filters", f"*{spec.name}*", 0.0, 0.0, hide=True),
+        *[
+            _sym_property(k, str(v), 0.0, 0.0, hide=True)
+            for k, v in (sim_properties or {}).items()
+            if v
+        ],
         f'\t\t(symbol "{_esc(spec.name)}_0_1"',
         "\t\t\t(rectangle",
         f"\t\t\t\t(start {_fmt(-box_hw)} {_fmt(box_hh)})",

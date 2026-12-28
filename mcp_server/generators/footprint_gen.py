@@ -158,26 +158,33 @@ def _pad_label_position(pin: PinSpec, spec: ModuleSpec) -> tuple[float, float]:
 
 
 def _pad_sexpr(pin: PinSpec, spec: ModuleSpec, scope: str) -> str:
-    """Render a KiCad 10 `(pad ...)` element for a module pin."""
+    """Render a KiCad 10 `(pad ...)` element supporting heterogeneous pad sizes, drills, plated slots, and NPTH."""
     uid = _det_uuid(scope, f"pad_{pin.number}_{pin.name}")
-    is_smd = spec.attr == "smd"
-    pad_type = "smd" if is_smd else "thru_hole"
+    pad_type = pin.pad_type or ("smd" if spec.attr == "smd" else "thru_hole")
+    is_smd = pad_type == "smd"
+    is_npth = pad_type == "np_thru_hole"
     shape = pin.shape if pin.shape in ("circle", "rect", "oval", "roundrect") else "circle"
+    pw = pin.pad_w if pin.pad_w is not None else spec.pad_size
+    ph = pin.pad_h if pin.pad_h is not None else spec.pad_size
+    drill = pin.drill if pin.drill is not None else spec.drill
 
     lines = [
-        f'\t(pad "{_esc(pin.number)}" {pad_type} {shape}',
+        f'\t(pad "{"" if is_npth else _esc(pin.number)}" {pad_type} {shape}',
         f'\t\t(at {_fmt(pin.x)} {_fmt(pin.y)})',
-        f'\t\t(size {_fmt(spec.pad_size)} {_fmt(spec.pad_size)})',
+        f'\t\t(size {_fmt(pw)} {_fmt(ph)})',
     ]
     if not is_smd:
-        lines.append(f"\t\t(drill {_fmt(spec.drill)})")
+        if pin.slot_w and pin.slot_h:
+            lines.append(f"\t\t(drill oval {_fmt(pin.slot_w)} {_fmt(pin.slot_h)})")
+        else:
+            lines.append(f"\t\t(drill {_fmt(drill)})")
         lines.append('\t\t(layers "*.Cu" "*.Mask")')
     else:
         lines.append('\t\t(layers "F.Cu" "F.Mask" "F.Paste")')
 
     if shape == "roundrect":
         lines.append("\t\t(roundrect_rratio 0.25)")
-    if not is_smd:
+    if not is_smd and not is_npth:
         lines.append("\t\t(remove_unused_layers no)")
     lines.append(f'\t\t(uuid "{uid}")')
     lines.append("\t)")

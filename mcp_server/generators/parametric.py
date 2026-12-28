@@ -17,8 +17,10 @@ from .footprint_gen import (
     _property,
     build_footprint_sexpr,
 )
+from .spice_gen import generate_spice_model_file
 from .symbol_gen import KICAD_SYM_VERSION, build_symbol_sexpr
 from .templates import ModuleSpec, PinSpec
+from .vrml_gen import generate_vrml_file
 
 
 def _build_pin_specs(spec: dict[str, Any]) -> tuple[tuple[PinSpec, ...], float, float, str]:
@@ -40,6 +42,12 @@ def _build_pin_specs(spec: dict[str, Any]) -> tuple[tuple[PinSpec, ...], float, 
                     electrical_type=str(item.get("electrical_type", "passive")),
                     side=str(item.get("side", "left")),
                     shape=str(item.get("shape", "rect" if idx == 1 else "circle")),
+                    pad_w=float(item["pad_w"]) if item.get("pad_w") is not None else None,
+                    pad_h=float(item["pad_h"]) if item.get("pad_h") is not None else None,
+                    drill=float(item["drill"]) if item.get("drill") is not None else None,
+                    slot_w=float(item["slot_w"]) if item.get("slot_w") is not None else None,
+                    slot_h=float(item["slot_h"]) if item.get("slot_h") is not None else None,
+                    pad_type=str(item["pad_type"]) if item.get("pad_type") else None,
                 )
             )
         xs = [p.x for p in pins]
@@ -114,7 +122,20 @@ def _build_pin_specs(spec: dict[str, Any]) -> tuple[tuple[PinSpec, ...], float, 
         for i in range(side_n):
             pins_list.append(PinSpec(str(3 * side_n + i + 1), f"P{3 * side_n + i + 1}", round(-offset0 - i * pitch, 4), round(-span_y / 2.0, 4), side="top", shape="roundrect"))
         if pkg in ("qfn", "dfn") and float(spec.get("ep_width", 0.0)) > 0 and float(spec.get("ep_height", 0.0)) > 0:
-            pins_list.append(PinSpec(str(pin_count + 1), "EP", 0.0, 0.0, electrical_type="power_in", side="bottom", shape="rect"))
+            pins_list.append(
+                PinSpec(
+                    str(pin_count + 1),
+                    "EP",
+                    0.0,
+                    0.0,
+                    electrical_type="power_in",
+                    side="bottom",
+                    shape="rect",
+                    pad_w=float(spec["ep_width"]),
+                    pad_h=float(spec["ep_height"]),
+                    pad_type="smd",
+                )
+            )
         body_w = float(spec.get("body_width", max(2.0, span_x - 1.0)))
         body_h = float(spec.get("body_height", max(2.0, span_y - 1.0)))
         return tuple(pins_list), body_w, body_h, "smd"
@@ -226,12 +247,29 @@ def build_mezzanine_footprint_sexpr(
     return "\n".join(parts) + "\n"
 
 
+def _attach_model_3d(fp_text: str, model_path: str) -> str:
+    """Insert a KiCad 10 `(model ...)` node before the closing parenthesis of a footprint S-expression."""
+    if not model_path or "(model " in fp_text:
+        return fp_text
+    close_i = fp_text.rfind(")")
+    if close_i == -1:
+        return fp_text
+    model_blk = (
+        f'\t(model "{_esc(model_path)}"\n'
+        f"\t\t(offset (xyz 0 0 0))\n"
+        f"\t\t(scale (xyz 1 1 1))\n"
+        f"\t\t(rotate (xyz 0 0 0))\n"
+        f"\t)\n"
+    )
+    return fp_text[:close_i] + model_blk + fp_text[close_i:]
+
+
 def generate_parametric_component(
     spec: dict[str, Any],
     output_dir: str,
     kind: str = "both",
 ) -> dict[str, Any]:
-    """Generate `.kicad_mod` and/or `.kicad_sym` from a generic parametric specification."""
+    """Generate a matched 4-file component bundle: `.kicad_mod`, `.kicad_sym`, `.wrl` (3D), and `.lib` (SPICE)."""
     name = str(spec.get("name", "")).strip()
     if not name:
         return {"status": "error", "error": "Parametric spec requires a non-empty 'name'."}
@@ -247,6 +285,10 @@ def generate_parametric_component(
     pad_size = float(spec.get("pad_size", spec.get("pad_width", default_smd_pad if attr == "smd" else 1.7)))
     final_w = max(body_w, float(spec.get("overhang_width", 0.0)))
     final_h = max(body_h, float(spec.get("overhang_height", 0.0)))
+    is_mez = str(spec.get("package_type", "")).strip().lower() == "mezzanine" or bool(spec.get("mezzanine", False))
+    want_3d = bool(spec.get("generate_3d", True))
+    want_spice = bool(spec.get("generate_spice", True))
+    explicit_model = str(spec.get("model_3d", "")).strip()
 
     mod_spec = ModuleSpec(
         name=name,
@@ -262,17 +304,47 @@ def generate_parametric_component(
         attr=attr,
         reference_prefix=str(spec.get("reference_prefix", "U")),
         datasheet=str(spec.get("datasheet", "")),
+        model_3d=explicit_model or (f"${{KIPRJMOD}}/models/{name}.wrl" if want_3d else ""),
     )
 
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     lib_name = str(spec.get("lib_name", "Project_Local")).strip() or "Project_Local"
     norm_kind = kind.strip().lower()
-    result: dict[str, Any] = {"status": "ok", "name": name, "package_type": spec.get("package_type", "custom"), "pin_count": len(pins)}
+    if norm_kind not in ("footprint", "symbol", "both", "model", "spice", "all"):
+        return {"status": "error", "error": f"Unsupported kind '{kind}'. Use: footprint, symbol, both, model, spice, all."}
 
-    if norm_kind in ("footprint", "both"):
+    result: dict[str, Any] = {
+        "status": "ok",
+        "name": name,
+        "package_type": spec.get("package_type", "custom"),
+        "pin_count": len(pins),
+    }
+
+    if want_3d and norm_kind in ("footprint", "both", "model", "all") and not explicit_model:
+        result["model_3d"] = generate_vrml_file(
+            mod_spec,
+            str(out_dir / "models"),
+            body_height_mm=float(spec.get("body_height_z", spec.get("height_mm", 1.6))),
+            is_mezzanine=is_mez,
+            standoff_height_mm=float(spec.get("standoff_height_mm", 8.5)),
+            body_offset_x=float(spec.get("body_offset_x", 0.0)),
+            body_offset_y=float(spec.get("body_offset_y", 0.0)),
+            mounting_holes=spec.get("mounting_holes"),
+        )
+
+    sim_props: dict[str, str] | None = None
+    if want_spice and norm_kind in ("symbol", "both", "spice", "all"):
+        spice_res = generate_spice_model_file(
+            mod_spec,
+            str(out_dir / "spice"),
+            spice_cfg=spec.get("spice") if isinstance(spec.get("spice"), dict) else None,
+        )
+        result["spice"] = spice_res
+        sim_props = spice_res.get("sim_properties")
+
+    if norm_kind in ("footprint", "both", "all"):
         fp_file = out_dir / f"{name}.kicad_mod"
-        is_mez = str(spec.get("package_type", "")).strip().lower() == "mezzanine" or bool(spec.get("mezzanine", False))
         if is_mez:
             fp_text = build_mezzanine_footprint_sexpr(
                 mod_spec,
@@ -283,6 +355,7 @@ def generate_parametric_component(
             )
         else:
             fp_text = build_footprint_sexpr(mod_spec)
+        fp_text = _attach_model_3d(fp_text, mod_spec.model_3d)
         fp_file.write_text(fp_text, encoding="utf-8")
         result["footprint"] = {
             "status": "ok",
@@ -291,12 +364,16 @@ def generate_parametric_component(
             "kicad_version": KICAD_MOD_VERSION,
             "pad_count": len(pins),
             "mezzanine": is_mez,
+            "model_3d": mod_spec.model_3d or None,
         }
 
-    if norm_kind in ("symbol", "both"):
+    if norm_kind in ("symbol", "both", "all"):
         sym_file = out_dir / f"{name}.kicad_sym"
         footprint_ref = str(spec.get("footprint_ref") or f"{lib_name}:{name}")
-        sym_file.write_text(build_symbol_sexpr(mod_spec, footprint_ref=footprint_ref), encoding="utf-8")
+        sym_file.write_text(
+            build_symbol_sexpr(mod_spec, footprint_ref=footprint_ref, sim_properties=sim_props),
+            encoding="utf-8",
+        )
         result["symbol"] = {
             "status": "ok",
             "symbol_name": name,
@@ -304,9 +381,7 @@ def generate_parametric_component(
             "kicad_version": KICAD_SYM_VERSION,
             "pin_count": len(pins),
             "footprint_ref": footprint_ref,
+            "has_spice_model": bool(sim_props),
         }
-
-    if norm_kind not in ("footprint", "symbol", "both"):
-        return {"status": "error", "error": f"Unsupported kind '{kind}'. Use: footprint, symbol, both."}
 
     return result

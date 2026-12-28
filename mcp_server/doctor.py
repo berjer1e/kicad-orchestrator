@@ -37,7 +37,14 @@ def diagnose() -> dict[str, Any]:
             importlib.util.find_spec("mcp") is not None,
             "installed" if importlib.util.find_spec("mcp") else "missing; install mcp_server/requirements.txt",
         ),
+        _check(
+            "pydantic",
+            importlib.util.find_spec("pydantic") is not None,
+            "installed" if importlib.util.find_spec("pydantic") else "missing; pip install pydantic>=2.0.0",
+        ),
     ]
+    kipy_ok = importlib.util.find_spec("kipy") is not None
+    pil_ok = importlib.util.find_spec("PIL") is not None
     kicad_cli_ok = False
     try:
         cli = discover_kicad_cli()
@@ -83,6 +90,8 @@ def diagnose() -> dict[str, Any]:
         "kicad_cli_ready": kicad_cli_ok,
         "freerouting_ready": freerouting_ready,
         "freerouting_detail": str(jar_path) if freerouting_ready else f"{fr_reason}; using built-in Python A* fallback",
+        "ipc_backend_installed": kipy_ok,
+        "pillow_crop_installed": pil_ok,
         "checks": checks,
         "kicad_cli_path_env": os.environ.get("KICAD_CLI_PATH"),
     }

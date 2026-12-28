@@ -156,6 +156,62 @@ class LibraryAndParametricTests(unittest.TestCase):
             self.assertIn('(symbol "MyRes_0_1"', sch_text)
             self.assertIn('(start -1.016 -2.54)', sch_text)
 
+    def test_generate_custom_emits_4_file_bundle_vrml_and_spice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "Bundle4"
+            gen = server.module(
+                action="generate_custom",
+                output_dir=str(proj / "gen"),
+                project_dir=str(proj),
+                lib_name="Project_Local",
+                use_cli=False,
+                spec={
+                    "name": "BuckMod_3V3",
+                    "package_type": "mezzanine",
+                    "pin_count": 4,
+                    "pitch": 2.54,
+                    "body_width": 17.0,
+                    "body_height": 11.0,
+                    "standoff_height_mm": 6.5,
+                    "mounting_holes": [{"x": 6.0, "y": 4.0, "drill": 2.2, "keepout_dia": 4.8}],
+                    "spice": {"type": "regulator", "vout": 3.3, "r_out": 0.05},
+                },
+            )
+            self.assertEqual(gen["status"], "ok")
+            for key in ("footprint", "symbol", "model_3d", "spice"):
+                self.assertIn(key, gen)
+                self.assertTrue(Path(gen[key]["file_path"]).is_file())
+            self.assertTrue((proj / "models" / "BuckMod_3V3.wrl").is_file())
+            self.assertTrue((proj / "spice" / "BuckMod_3V3.lib").is_file())
+
+            fp_text = Path(gen["footprint"]["file_path"]).read_text(encoding="utf-8")
+            self.assertIn('(model "${KIPRJMOD}/models/BuckMod_3V3.wrl"', fp_text)
+            sym_text = Path(gen["symbol"]["file_path"]).read_text(encoding="utf-8")
+            self.assertIn('"Sim.Library" "${KIPRJMOD}/spice/BuckMod_3V3.lib"', sym_text)
+            self.assertIn('"Sim.Device" "SUBCKT"', sym_text)
+            wrl_text = Path(gen["model_3d"]["file_path"]).read_text(encoding="utf-8")
+            self.assertTrue(wrl_text.startswith("#VRML V2.0 utf8"))
+            self.assertIn("Cylinder", wrl_text)
+
+            import spice_simulator
+            if spice_simulator.discover_ngspice_library() is not None:
+                lib_text = Path(gen["spice"]["file_path"]).read_text(encoding="utf-8")
+                deck = (
+                    f"* Test BuckMod_3V3 macromodel\n"
+                    f"{lib_text}\n"
+                    f"Vin vin 0 DC 12\n"
+                    f"X1 vin 0 nc_out vout BuckMod_3V3\n"
+                    f"Rload vout 0 100\n"
+                    f".op\n.end\n"
+                )
+                sim = spice_simulator.run_spice_simulation(
+                    netlist_text=deck,
+                    analysis="op",
+                    expected_voltages={"vout": {"min": 3.2, "max": 3.4}},
+                )
+                self.assertEqual(sim["status"], "ok")
+                self.assertTrue(sim["passed"], sim)
+
 
 if __name__ == "__main__":
     unittest.main()

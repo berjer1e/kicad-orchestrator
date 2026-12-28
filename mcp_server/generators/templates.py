@@ -22,6 +22,12 @@ class PinSpec:
     side: str = "left"
     shape: str = "circle"
     description: str = ""
+    pad_w: float | None = None
+    pad_h: float | None = None
+    drill: float | None = None
+    slot_w: float | None = None
+    slot_h: float | None = None
+    pad_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,7 @@ class ModuleSpec:
     max_current: str = ""
     usb_overhang_left: float = 0.0
     usb_width: float = 0.0
+    model_3d: str = ""
     notes: tuple[str, ...] = field(default_factory=tuple)
 
 

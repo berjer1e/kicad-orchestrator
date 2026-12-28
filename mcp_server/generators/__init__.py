@@ -12,13 +12,17 @@ from typing import Any
 from .bom_parser import parse_bom_spec
 from .footprint_gen import generate_footprint_file
 from .parametric import generate_parametric_component
+from .spice_gen import generate_spice_model_file
 from .symbol_gen import generate_symbol_file
 from .templates import MODULE_SPECS, spec_to_summary_dict
+from .vrml_gen import generate_vrml_file
 
 __all__ = [
     "list_supported_modules",
     "generate_footprint",
     "generate_symbol",
+    "generate_vrml_file",
+    "generate_spice_model_file",
     "generate_parametric_component",
     "parse_bom_spec",
 ]

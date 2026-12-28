@@ -27,11 +27,11 @@ class TestServerCliAndCrossOs(unittest.TestCase):
     """Test schema synchronization, CLI error handling, portable client setup, and cross-OS CLI discovery."""
 
     def test_schema_sync_matches_checked_in_schemas(self) -> None:
-        """Verify `sync_mcp_schemas` exports 10 valid object-typed schemas matching `mcp_server/schemas/`."""
+        """Verify `sync_mcp_schemas` exports 15 valid object-typed schemas matching `mcp_server/schemas/`."""
         with TemporaryDirectory() as tmp:
             res = server.sync_mcp_schemas(tmp)
             self.assertEqual(res["status"], "ok")
-            self.assertEqual(res["tool_count"], 10)
+            self.assertEqual(res["tool_count"], 15)
             repo_schemas = _MCP_DIR / "schemas"
             for tool_name in res["tools"]:
                 gen_data = json.loads((Path(tmp) / f"{tool_name}.json").read_text(encoding="utf-8"))

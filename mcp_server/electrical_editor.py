@@ -21,6 +21,9 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
             {"name": "Signal", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.6, "via_drill": 0.3},
             {"name": "Bus", "track_width": 0.30, "clearance": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
             {"name": "Clock", "track_width": 0.25, "clearance": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
+            {"name": "DiffPair_90", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.5, "via_drill": 0.25, "diff_pair_width": 0.20, "diff_pair_gap": 0.18, "diff_pair_via_gap": 0.25},
+            {"name": "DiffPair_100", "track_width": 0.18, "clearance": 0.20, "via_diameter": 0.5, "via_drill": 0.25, "diff_pair_width": 0.18, "diff_pair_gap": 0.20, "diff_pair_via_gap": 0.25},
+            {"name": "RF_50", "track_width": 0.35, "clearance": 0.30, "via_diameter": 0.5, "via_drill": 0.25},
             {"name": "Power", "track_width": 0.50, "clearance": 0.20, "via_diameter": 0.8, "via_drill": 0.4},
             {"name": "Power_High", "track_width": 1.20, "clearance": 0.25, "via_diameter": 1.0, "via_drill": 0.5},
         ],
@@ -37,6 +40,14 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
             {"pattern": "VDD*", "netclass": "Power"},
             {"pattern": "GND*", "netclass": "Power"},
             {"pattern": "VSS*", "netclass": "Power"},
+            {"pattern": "*USB_D*", "netclass": "DiffPair_90"},
+            {"pattern": "*D+*", "netclass": "DiffPair_90"},
+            {"pattern": "*D-*", "netclass": "DiffPair_90"},
+            {"pattern": "*CANH*", "netclass": "DiffPair_100"},
+            {"pattern": "*CANL*", "netclass": "DiffPair_100"},
+            {"pattern": "*ETH_*", "netclass": "DiffPair_100"},
+            {"pattern": "*RF*", "netclass": "RF_50"},
+            {"pattern": "*ANT*", "netclass": "RF_50"},
             {"pattern": "*XTAL*", "netclass": "Clock"},
             {"pattern": "*CLK*", "netclass": "Clock"},
             {"pattern": "*SCK*", "netclass": "Clock"},
@@ -602,6 +613,78 @@ def parse_kicad_netlist(netlist_text: str) -> dict[str, Any]:
     return {"components": components, "nets": sorted(set(nets)), "assignments": assignments}
 
 
+def _resolve_footprint_path_for_id(fp_id: str, project_dir: str) -> Path | None:
+    """Resolve a KiCad `Lib:Footprint` identifier to an on-disk `.kicad_mod` file."""
+    if not fp_id.strip():
+        return None
+    try:
+        import library_manager
+    except ImportError:
+        from . import library_manager
+
+    if ":" in fp_id:
+        want_lib, want_name = fp_id.split(":", 1)
+    else:
+        want_lib, want_name = "", fp_id.strip()
+
+    for lib_name, pretty_dir, _src in library_manager._collect_library_locations("footprint", project_dir):
+        if want_lib and lib_name != want_lib:
+            continue
+        cand = pretty_dir / f"{want_name}.kicad_mod"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _propagate_properties_to_pcb(pcb_path: Path, prop_map: dict[str, dict[str, str]]) -> int:
+    """Stamp `LCSC`/`MPN`/`Datasheet` properties from schematic onto matching PCB footprints."""
+    if not prop_map:
+        return 0
+    text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    parts: list[str] = []
+    last = 0
+    stamped = 0
+    for start, end, block in _extract_footprint_blocks(text):
+        m_ref = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', block)
+        ref = m_ref.group(1) if m_ref else ""
+        wanted = prop_map.get(ref)
+        if not wanted:
+            continue
+        updated = block
+        changed = False
+        for k, v in wanted.items():
+            if not v:
+                continue
+            pat = rf'(\(property\s+"{re.escape(k)}"\s+)"[^"]*"'
+            if re.search(pat, updated):
+                updated = re.sub(pat, rf'\1"{v}"', updated, count=1)
+                changed = True
+            else:
+                prop_blk = (
+                    f'\t\t(property "{k}" "{v}"\n'
+                    f'\t\t\t(at 0 0 0)\n'
+                    f'\t\t\t(layer "F.Fab")\n'
+                    f'\t\t\t(hide yes)\n'
+                    f'\t\t\t(uuid "{uuid.uuid4()}")\n'
+                    f'\t\t\t(effects (font (size 1 1) (thickness 0.15)))\n'
+                    f'\t\t)'
+                )
+                ins = updated.find("\n\t\t(pad ")
+                if ins == -1:
+                    ins = updated.rfind(")")
+                updated = updated[:ins] + "\n" + prop_blk + updated[ins:]
+                changed = True
+        if changed:
+            parts.append(text[last:start])
+            parts.append(updated)
+            last = end
+            stamped += 1
+    if stamped:
+        parts.append(text[last:])
+        pcb_path.write_text("".join(parts), encoding="utf-8")
+    return stamped
+
+
 def sync_pcb_from_schematic(
     pcb_path: str,
     sch_path: str = "",
@@ -610,19 +693,22 @@ def sync_pcb_from_schematic(
     netlist_file: str = "",
     strict: bool = False,
     dry_run: bool = False,
+    place_missing_footprints: bool = True,
 ) -> dict[str, Any]:
-    """Export `.kicad_sch` netlist via `kicad-cli` (or read `netlist_file`) and sync nets/pads onto `.kicad_pcb`."""
+    """True headless F8: export `.kicad_sch` netlist, optionally place missing footprints, propagate LCSC/MPN, and sync nets."""
     import tempfile
 
     try:
         import pcb_inspector
+        import schematic_generator
     except ImportError:
-        from . import pcb_inspector
+        from . import pcb_inspector, schematic_generator
 
     pcb = Path(pcb_path).expanduser().resolve()
     if not pcb.is_file():
         return {"status": "error", "error": f"PCB file not found: {pcb}"}
 
+    sch = Path(sch_path).expanduser().resolve() if sch_path else pcb.with_suffix(".kicad_sch")
     net_text = ""
     if netlist_file:
         nf = Path(netlist_file).expanduser().resolve()
@@ -630,7 +716,6 @@ def sync_pcb_from_schematic(
             return {"status": "error", "error": f"Netlist file not found: {nf}"}
         net_text = nf.read_text(encoding="utf-8", errors="replace")
     else:
-        sch = Path(sch_path).expanduser().resolve() if sch_path else pcb.with_suffix(".kicad_sch")
         if not sch.is_file():
             return {"status": "error", "error": f"Schematic file not found: {sch}"}
         if cli is None:
@@ -647,19 +732,68 @@ def sync_pcb_from_schematic(
             net_text = out_net.read_text(encoding="utf-8", errors="replace")
 
     parsed = parse_kicad_netlist(net_text)
+    sch_props: dict[str, dict[str, str]] = {}
+    if sch.is_file():
+        sch_info = schematic_generator.read_schematic(str(sch), compact=True)
+        if sch_info.get("status") == "ok":
+            for c in sch_info.get("components") or []:
+                ref = str(c.get("reference", ""))
+                if not ref:
+                    continue
+                pm: dict[str, str] = {}
+                if c.get("lcsc"):
+                    pm["LCSC"] = str(c["lcsc"])
+                if c.get("mpn"):
+                    pm["MPN"] = str(c["mpn"])
+                if c.get("datasheet"):
+                    pm["Datasheet"] = str(c["datasheet"])
+                if pm:
+                    sch_props[ref] = pm
+
     layout = pcb_inspector.inspect_pcb_layout(str(pcb), compact=False)
     pcb_refs = {
         str(fp.get("reference") or fp.get("ref") or "")
         for fp in layout.get("footprints", [])
         if fp.get("reference") or fp.get("ref")
     }
-    sch_refs = {c["reference"] for c in parsed["components"] if not c["reference"].startswith("#")}
+    comp_by_ref = {c["reference"]: c for c in parsed["components"] if not c["reference"].startswith("#")}
+    sch_refs = set(comp_by_ref)
 
     missing_on_pcb = sorted(sch_refs - pcb_refs)
     extra_on_pcb = sorted(r for r in (pcb_refs - sch_refs) if not r.upper().startswith(("H", "FID", "TP", "MH")))
 
+    planned_additions: list[dict[str, Any]] = []
+    unresolved_footprints: list[dict[str, str]] = []
+    if place_missing_footprints and missing_on_pcb:
+        bbox = layout.get("board_bbox") or {"min_x": 0.0, "min_y": 0.0, "max_x": 100.0, "max_y": 80.0}
+        start_x = float(bbox["min_x"]) + 10.0
+        start_y = float(bbox["min_y"]) + 10.0
+        max_x = max(start_x + 20.0, float(bbox["max_x"]) - 10.0)
+        col_step, row_step = 12.0, 10.0
+        cx, cy = start_x, start_y
+        for ref in missing_on_pcb:
+            cinfo = comp_by_ref[ref]
+            fp_id = cinfo.get("footprint", "")
+            fp_path = _resolve_footprint_path_for_id(fp_id, str(pcb.parent))
+            if fp_path is None:
+                unresolved_footprints.append({"reference": ref, "footprint": fp_id})
+                continue
+            planned_additions.append({
+                "fp_path": str(fp_path),
+                "reference": ref,
+                "value": cinfo.get("value", ref),
+                "x": round(cx, 3),
+                "y": round(cy, 3),
+                "anchor": "center",
+            })
+            cx += col_step
+            if cx > max_x:
+                cx = start_x
+                cy += row_step
+
+    effective_refs = pcb_refs | {item["reference"] for item in planned_additions}
     applicable_assignments = [
-        a for a in parsed["assignments"] if a["reference"] in pcb_refs
+        a for a in parsed["assignments"] if a["reference"] in effective_refs
     ]
     if dry_run:
         return {
@@ -669,19 +803,33 @@ def sync_pcb_from_schematic(
             "schematic_components": len(sch_refs),
             "pcb_components": len(pcb_refs),
             "missing_on_pcb": missing_on_pcb,
+            "footprints_to_place": [item["reference"] for item in planned_additions],
+            "unresolved_footprints": unresolved_footprints,
             "extra_on_pcb": extra_on_pcb,
             "net_count": len(parsed["nets"]),
             "assignments_planned": len(applicable_assignments),
         }
 
     target_pcb = output_path or str(pcb)
+    working_pcb = str(pcb)
+    placed_refs: list[str] = []
+    if planned_additions:
+        add_res = pcb_editor.add_footprints_to_pcb(
+            pcb_path=working_pcb,
+            footprints=planned_additions,
+            output_path=target_pcb,
+        )
+        if add_res.get("status") == "error":
+            return add_res
+        working_pcb = str(add_res.get("saved_path") or target_pcb)
+        placed_refs = list(add_res.get("added_footprints") or [])
+        missing_on_pcb = sorted(set(missing_on_pcb) - set(placed_refs))
+
     if parsed["nets"]:
-        decl_res = add_nets_to_pcb(str(pcb), parsed["nets"], output_path=target_pcb)
+        decl_res = add_nets_to_pcb(working_pcb, parsed["nets"], output_path=target_pcb)
         if decl_res.get("status") == "error":
             return decl_res
-        working_pcb = str(decl_res.get("output_path") or target_pcb)
-    else:
-        working_pcb = target_pcb
+        working_pcb = str(decl_res.get("saved_path") or target_pcb)
 
     assign_res = assign_pad_nets(
         working_pcb,
@@ -689,13 +837,20 @@ def sync_pcb_from_schematic(
         output_path=target_pcb,
         strict=strict,
     )
+    final_pcb = str(assign_res.get("saved_path") or target_pcb)
+    stamped_props = _propagate_properties_to_pcb(Path(final_pcb), sch_props) if Path(final_pcb).is_file() else 0
+
     return {
         "status": assign_res.get("status", "ok"),
-        "pcb_path": str(assign_res.get("output_path") or target_pcb),
+        "pcb_path": final_pcb,
+        "saved_path": final_pcb,
         "schematic_components": len(sch_refs),
-        "pcb_components": len(pcb_refs),
+        "pcb_components": len(pcb_refs) + len(placed_refs),
+        "placed_footprints": placed_refs,
         "missing_on_pcb": missing_on_pcb,
+        "unresolved_footprints": unresolved_footprints,
         "extra_on_pcb": extra_on_pcb,
+        "properties_propagated": stamped_props,
         "net_count": len(parsed["nets"]),
         "assignments_applied": len(applicable_assignments),
         "assign_details": assign_res,

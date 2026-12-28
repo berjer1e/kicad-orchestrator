@@ -63,8 +63,10 @@ def _extract_engineering_features(
     power_rails = [
         {
             "net": r.get("net"),
-            "min_width_mm": r.get("min_width_mm"),
-            "voltage_drop_v": r.get("estimated_voltage_drop_v"),
+            "ipc_min_width_mm": r.get("ipc_min_width_mm"),
+            "voltage_drop_v": r.get("voltage_drop_v"),
+            "width_passed": r.get("width_passed", True),
+            "voltage_drop_passed": r.get("voltage_drop_passed", True),
         }
         for r in (traces.get("power_net_analysis") or [])
     ]
@@ -72,6 +74,19 @@ def _extract_engineering_features(
     mez = (mech.get("mezzanine_and_standoff_audit") or {}).get("mezzanine_25d") or {}
     edge_items = mech.get("edge_interface_orientation_audit") or []
     mt = layout.get("mounting_technology") or {}
+
+    try:
+        from core.rule_engine import audit_diff_pairs, audit_keepout_violations, audit_return_paths
+        _, tree = pcb_inspector._parse_pcb_file(layout["pcb_path"])
+        nmap = pcb_inspector._extract_net_map(tree)
+        segs = pcb_inspector._extract_segments(tree, nmap)
+        vias = pcb_inspector._extract_vias(tree, nmap)
+        zones = pcb_inspector._extract_zones(tree, nmap)
+        ko_info = audit_keepout_violations(tree, segs, vias)
+        rp_info = audit_return_paths(tree, segs, zones)
+        dp_info = audit_diff_pairs(segs)
+    except Exception:
+        ko_info, rp_info, dp_info = {}, {}, {}
 
     return {
         "layers": layout.get("layer_count", 2),
@@ -88,6 +103,9 @@ def _extract_engineering_features(
         "has_crystal": bool(crit.get("crystal_nets")),
         "decoupling_cap_count": len(crit.get("decoupling_capacitors") or []),
         "i2c_or_clock_nets": len(crit.get("i2c_and_clock_nets") or []),
+        "keepout_zone_count": int(ko_info.get("keepout_count", 0)),
+        "diff_pair_count": int(dp_info.get("pair_count", 0)),
+        "return_path_violations": int(rp_info.get("violation_count", 0)),
         "edge_interfaces": [
             {"reference": e.get("reference"), "edge": e.get("nearest_edge"), "passed": e.get("passed")}
             for e in edge_items

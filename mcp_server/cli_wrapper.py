@@ -644,18 +644,128 @@ class KiCadCLI:
         return _finalize_pcb_export_result(result, board, target_board, refill_zones)
 
     def export_sch_pdf(self, sch_path: str, output_path: str) -> dict[str, Any]:
-        """Export a `.kicad_sch` schematic (including hierarchical sheets) to PDF.
-
-        Args:
-            sch_path: Path to the root `.kicad_sch` file.
-            output_path: Destination `.pdf` file path.
-
-        Returns:
-            Dictionary with exported PDF metadata and KiCad lock info.
-        """
+        """Export a `.kicad_sch` schematic (including hierarchical sheets) to PDF."""
         schematic = _require_existing_path(sch_path, "Schematic file")
         result = self._export_to_file(["sch", "export", "pdf"], schematic, output_path)
         return _attach_lock_info(result, schematic)
+
+    def export_sch_svg(self, sch_path: str, output_dir: str) -> dict[str, Any]:
+        """Export `.kicad_sch` sheets as SVG files into `output_dir` for visual QA."""
+        schematic = _require_existing_path(sch_path, "Schematic file")
+        result = self._export_to_dir(["sch", "export", "svg"], schematic, output_dir)
+        return _attach_lock_info(result, schematic)
+
+    def export_sch_bom(
+        self,
+        sch_path: str,
+        output_path: str,
+        fields: str = "Reference,Value,Footprint,LCSC,MPN,QUANTITY,DNP",
+        labels: str = "Refs,Value,Footprint,LCSC,MPN,Qty,DNP",
+        group_by: str = "Value,Footprint,LCSC",
+        exclude_dnp: bool = True,
+    ) -> dict[str, Any]:
+        """Export a native KiCad 10 grouped CSV BOM from `.kicad_sch`."""
+        schematic = _require_existing_path(sch_path, "Schematic file")
+        extra = ["--fields", fields, "--labels", labels, "--group-by", group_by]
+        if exclude_dnp:
+            extra.append("--exclude-dnp")
+        result = self._export_to_file(["sch", "export", "bom"], schematic, output_path, extra_args=extra)
+        return _attach_lock_info(result, schematic)
+
+    def export_pcb_pos(
+        self,
+        pcb_path: str,
+        output_path: str,
+        side: str = "both",
+        fmt: str = "csv",
+        units: str = "mm",
+        smd_only: bool = False,
+    ) -> dict[str, Any]:
+        """Export a native KiCad 10 Pick&Place position file (`.csv` or `.pos`)."""
+        board = _require_existing_path(pcb_path, "PCB file")
+        extra = ["--side", side, "--format", fmt, "--units", units]
+        if smd_only:
+            extra.append("--smd-only")
+        result = self._export_to_file(["pcb", "export", "pos"], board, output_path, extra_args=extra)
+        return _attach_lock_info(result, board)
+
+    def export_pcb_dxf(
+        self,
+        pcb_path: str,
+        output_path: str,
+        layers: list[str] | None = None,
+        refill_zones: bool = True,
+    ) -> dict[str, Any]:
+        """Export a single mechanical DXF drawing (mm units) for enclosure CAD fit checks."""
+        board = _require_existing_path(pcb_path, "PCB file")
+        selected = layers if layers else ["Edge.Cuts", "F.Fab", "F.CrtYd"]
+        extra = ["--mode-single", "--output-units", "mm", "--layers", ",".join(selected)]
+        with self._prepared_pcb_for_export(board, refill_zones=refill_zones) as target_board:
+            result = self._export_to_file(["pcb", "export", "dxf"], target_board, output_path, extra)
+        return _finalize_pcb_export_result(result, board, target_board, refill_zones)
+
+    def export_pcb_glb(
+        self,
+        pcb_path: str,
+        output_path: str,
+        refill_zones: bool = True,
+    ) -> dict[str, Any]:
+        """Export a binary GLTF (`.glb`) 3D scene of the PCB."""
+        board = _require_existing_path(pcb_path, "PCB file")
+        extra = ["--force", "--subst-models"]
+        with self._prepared_pcb_for_export(board, refill_zones=refill_zones) as target_board:
+            result = self._export_to_file(["pcb", "export", "glb"], target_board, output_path, extra)
+        return _finalize_pcb_export_result(result, board, target_board, refill_zones)
+
+    def export_pcb_ipc2581(
+        self,
+        pcb_path: str,
+        output_path: str,
+        refill_zones: bool = True,
+    ) -> dict[str, Any]:
+        """Export a manufacturing IPC-2581 package for the PCB."""
+        board = _require_existing_path(pcb_path, "PCB file")
+        extra = ["--units", "mm"]
+        with self._prepared_pcb_for_export(board, refill_zones=refill_zones) as target_board:
+            result = self._export_to_file(["pcb", "export", "ipc2581"], target_board, output_path, extra)
+        return _finalize_pcb_export_result(result, board, target_board, refill_zones)
+
+    def export_pcb_odb(
+        self,
+        pcb_path: str,
+        output_path: str,
+        refill_zones: bool = True,
+    ) -> dict[str, Any]:
+        """Export a zipped ODB++ manufacturing archive for the PCB."""
+        board = _require_existing_path(pcb_path, "PCB file")
+        extra = ["--units", "mm", "--compression", "zip"]
+        with self._prepared_pcb_for_export(board, refill_zones=refill_zones) as target_board:
+            result = self._export_to_file(["pcb", "export", "odb"], target_board, output_path, extra)
+        return _finalize_pcb_export_result(result, board, target_board, refill_zones)
+
+    def export_pcb_stats(self, pcb_path: str, output_path: str) -> dict[str, Any]:
+        """Export KiCad 10 native board statistics JSON report."""
+        board = _require_existing_path(pcb_path, "PCB file")
+        extra = ["--format", "json", "--units", "mm"]
+        result = self._export_to_file(["pcb", "export", "stats"], board, output_path, extra)
+        out_p = Path(output_path).expanduser().resolve()
+        if result.get("status") == "ok" and out_p.is_file():
+            try:
+                result["stats"] = json.loads(out_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        return _attach_lock_info(result, board)
+
+    def run_jobset(self, project_path: str, jobset_file: str, output_name: str = "") -> dict[str, Any]:
+        """Execute a KiCad 10 `.kicad_jobset` batch export recipe."""
+        proj = _require_existing_path(project_path, "Project file")
+        jfile = _require_existing_path(jobset_file, "Jobset file")
+        args = ["jobset", "run", "-f", str(jfile)]
+        if output_name.strip():
+            args.extend(["--output", output_name.strip()])
+        args.append(str(proj))
+        res = self._run(args)
+        return {"status": "ok", "project_path": str(proj), "jobset_file": str(jfile), "stdout": res.stdout, "stderr": res.stderr}
 
     def export_sch_netlist(
         self,

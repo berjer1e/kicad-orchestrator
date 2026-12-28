@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kicad-orchestrator"
-version = "0.7.0"
-description = "Cross-platform KiCad 9/10 MCP server with pure-Python S-expression editing, Specctra Freerouting bridge, IPC-2221 audits, and deterministic verification."
+version = "1.0.0"
+description = "AI-first KiCad 10 MCP server (15 tools) with Dual Headless/Live IPC backend, RuleEngine audits, circuit blocks, engineering calculators, Specctra Freerouting, and deterministic RL/SFT verification."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-or-later"
 authors = [
   {name = "berjer1e"}
 ]
-keywords = ["kicad", "pcb", "eda", "mcp", "freerouting", "hardware", "schematic"]
+keywords = ["kicad", "pcb", "eda", "mcp", "freerouting", "hardware", "schematic", "ipc"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -30,6 +30,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ipc = [
+  "kicad-python>=0.9.0",
+]
+vision = [
+  "pillow>=10.0.0",
+]
 delegate = [
   "google-genai>=2.30.1",
   "google-antigravity>=0.1.23",

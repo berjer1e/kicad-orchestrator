@@ -332,8 +332,125 @@ def _format_via(
     )
 
 
+def _format_arc(
+    sx: float,
+    sy: float,
+    mx: float,
+    my: float,
+    ex: float,
+    ey: float,
+    width: float,
+    layer: str,
+    net_token: str,
+) -> str:
+    """Format a KiCad 10 copper `(arc ...)` S-expression block."""
+    uid = str(uuid.uuid4())
+    return (
+        f"\t(arc\n"
+        f"\t\t(start {round(sx, 4):g} {round(sy, 4):g})\n"
+        f"\t\t(mid {round(mx, 4):g} {round(my, 4):g})\n"
+        f"\t\t(end {round(ex, 4):g} {round(ey, 4):g})\n"
+        f"\t\t(width {round(width, 4):g})\n"
+        f'\t\t(layer "{layer}")\n'
+        f"\t\t{net_token}\n"
+        f'\t\t(uuid "{uid}")\n'
+        f"\t)"
+    )
+
+
+def _format_cutout_items(cutouts: list[dict[str, Any]], sw: float) -> list[str]:
+    """Format internal board cutouts/slots (`rect`, `circle`, `polygon`, `slot`) on `Edge.Cuts`."""
+    items: list[str] = []
+    for cut in cutouts:
+        ctype = str(cut.get("type", "rect")).strip().lower()
+        if ctype == "rect":
+            cx0 = float(cut.get("x", cut.get("min_x", 0.0)))
+            cy0 = float(cut.get("y", cut.get("min_y", 0.0)))
+            cx1 = float(cut["max_x"]) if "max_x" in cut else (cx0 + float(cut.get("width", 5.0)))
+            cy1 = float(cut["max_y"]) if "max_y" in cut else (cy0 + float(cut.get("height", 5.0)))
+            items.append(
+                f"\t(gr_rect\n"
+                f"\t\t(start {round(cx0, 4):g} {round(cy0, 4):g})\n"
+                f"\t\t(end {round(cx1, 4):g} {round(cy1, 4):g})\n"
+                f"\t\t(stroke (width {sw:g}) (type default))\n"
+                f"\t\t(fill no)\n"
+                f'\t\t(layer "Edge.Cuts")\n'
+                f'\t\t(uuid "{uuid.uuid4()}")\n'
+                f"\t)"
+            )
+        elif ctype == "circle":
+            cx = float(cut.get("x", 0.0))
+            cy = float(cut.get("y", 0.0))
+            rad = float(cut.get("radius", float(cut.get("diameter", 3.0)) * 0.5))
+            items.append(
+                f"\t(gr_circle\n"
+                f"\t\t(center {round(cx, 4):g} {round(cy, 4):g})\n"
+                f"\t\t(end {round(cx + rad, 4):g} {round(cy, 4):g})\n"
+                f"\t\t(stroke (width {sw:g}) (type default))\n"
+                f"\t\t(fill no)\n"
+                f'\t\t(layer "Edge.Cuts")\n'
+                f'\t\t(uuid "{uuid.uuid4()}")\n'
+                f"\t)"
+            )
+        elif ctype == "polygon":
+            pts = [(float(p[0]), float(p[1])) for p in (cut.get("points") or [])]
+            if len(pts) >= 3:
+                for (px1, py1), (px2, py2) in zip(pts, pts[1:] + [pts[0]]):
+                    items.append(
+                        f"\t(gr_line\n"
+                        f"\t\t(start {round(px1, 4):g} {round(py1, 4):g})\n"
+                        f"\t\t(end {round(px2, 4):g} {round(py2, 4):g})\n"
+                        f"\t\t(stroke (width {sw:g}) (type default))\n"
+                        f'\t\t(layer "Edge.Cuts")\n'
+                        f'\t\t(uuid "{uuid.uuid4()}")\n'
+                        f"\t)"
+                    )
+        elif ctype == "slot":
+            x1, y1 = float(cut.get("x1", cut.get("x", 0.0))), float(cut.get("y1", cut.get("y", 0.0)))
+            x2 = float(cut.get("x2", x1 + float(cut.get("length", 6.0))))
+            y2 = float(cut.get("y2", y1))
+            w = max(0.5, float(cut.get("width", 1.5)))
+            r = w * 0.5
+            dx, dy = x2 - x1, y2 - y1
+            L = math.hypot(dx, dy) or 1.0
+            nx, ny = -dy / L * r, dx / L * r
+            ux, uy = dx / L * r, dy / L * r
+            items.extend([
+                f'\t(gr_line (start {round(x1 + nx, 4):g} {round(y1 + ny, 4):g}) (end {round(x2 + nx, 4):g} {round(y2 + ny, 4):g}) (stroke (width {sw:g}) (type default)) (layer "Edge.Cuts") (uuid "{uuid.uuid4()}"))',
+                f'\t(gr_line (start {round(x2 - nx, 4):g} {round(y2 - ny, 4):g}) (end {round(x1 - nx, 4):g} {round(y1 - ny, 4):g}) (stroke (width {sw:g}) (type default)) (layer "Edge.Cuts") (uuid "{uuid.uuid4()}"))',
+                f'\t(gr_arc (start {round(x2 + nx, 4):g} {round(y2 + ny, 4):g}) (mid {round(x2 + ux, 4):g} {round(y2 + uy, 4):g}) (end {round(x2 - nx, 4):g} {round(y2 - ny, 4):g}) (stroke (width {sw:g}) (type default)) (layer "Edge.Cuts") (uuid "{uuid.uuid4()}"))',
+                f'\t(gr_arc (start {round(x1 - nx, 4):g} {round(y1 - ny, 4):g}) (mid {round(x1 - ux, 4):g} {round(y1 - uy, 4):g}) (end {round(x1 + nx, 4):g} {round(y1 + ny, 4):g}) (stroke (width {sw:g}) (type default)) (layer "Edge.Cuts") (uuid "{uuid.uuid4()}"))',
+            ])
+        else:
+            raise ValueError(f"Unsupported cutout type '{ctype}'. Use: rect, circle, polygon, slot.")
+    return items
+
+
 def _format_edge_cuts(outline: dict[str, Any]) -> list[str]:
-    """Generate `Edge.Cuts` graphic blocks supporting `x/x_mm/min_x`, `y/y_mm/min_y`, `width/width_mm`, `height/height_mm`, and `corner_radius_mm`."""
+    """Generate `Edge.Cuts` graphic blocks supporting rect, rounded rect, custom polygon `points`, and internal `cutouts`."""
+    sw = float(outline.get("stroke_width", 0.1))
+    cutouts = outline.get("cutouts") or []
+
+    if "points" in outline and isinstance(outline["points"], list) and len(outline["points"]) >= 3:
+        pts = [(float(p[0]), float(p[1])) for p in outline["points"]]
+        items: list[str] = []
+        for (px1, py1), (px2, py2) in zip(pts, pts[1:] + [pts[0]]):
+            items.append(
+                f"\t(gr_line\n"
+                f"\t\t(start {round(px1, 4):g} {round(py1, 4):g})\n"
+                f"\t\t(end {round(px2, 4):g} {round(py2, 4):g})\n"
+                f"\t\t(stroke (width {sw:g}) (type default))\n"
+                f'\t\t(layer "Edge.Cuts")\n'
+                f'\t\t(uuid "{uuid.uuid4()}")\n'
+                f"\t)"
+            )
+        if cutouts:
+            items.extend(_format_cutout_items(cutouts, sw))
+        return items
+
+    if cutouts and not any(k in outline for k in ("width", "width_mm", "max_x", "height", "height_mm", "max_y")):
+        return _format_cutout_items(cutouts, sw)
+
     x0 = float(outline.get("x", outline.get("x_mm", outline.get("min_x", 0.0))))
     y0 = float(outline.get("y", outline.get("y_mm", outline.get("min_y", 0.0))))
     if "width" in outline or "width_mm" in outline:
@@ -341,21 +458,20 @@ def _format_edge_cuts(outline: dict[str, Any]) -> list[str]:
     elif "max_x" in outline:
         w = float(outline["max_x"]) - x0
     else:
-        raise ValueError("board_outline requires 'width' (or 'width_mm' / 'max_x').")
+        raise ValueError("board_outline requires 'width' (or 'width_mm' / 'max_x') or 'points'.")
     if "height" in outline or "height_mm" in outline:
         h = float(outline.get("height", outline.get("height_mm", 0.0)))
     elif "max_y" in outline:
         h = float(outline["max_y"]) - y0
     else:
-        raise ValueError("board_outline requires 'height' (or 'height_mm' / 'max_y').")
+        raise ValueError("board_outline requires 'height' (or 'height_mm' / 'max_y') or 'points'.")
     r = float(outline.get("corner_radius_mm", outline.get("corner_radius", 0.0)))
-    sw = float(outline.get("stroke_width", 0.1))
     x1 = x0 + w
     y1 = y0 + h
 
     if r <= 0.0:
         uid = str(uuid.uuid4())
-        return [
+        items = [
             f"\t(gr_rect\n"
             f"\t\t(start {round(x0, 4):g} {round(y0, 4):g})\n"
             f"\t\t(end {round(x1, 4):g} {round(y1, 4):g})\n"
@@ -365,6 +481,9 @@ def _format_edge_cuts(outline: dict[str, Any]) -> list[str]:
             f'\t\t(uuid "{uid}")\n'
             f"\t)"
         ]
+        if cutouts:
+            items.extend(_format_cutout_items(cutouts, sw))
+        return items
 
     r = min(r, w / 2.0, h / 2.0)
     k = r * (1.0 - math.sqrt(0.5))
@@ -380,7 +499,7 @@ def _format_edge_cuts(outline: dict[str, Any]) -> list[str]:
         (x0 + r, y1, x0 + k, y1 - k, x0, y1 - r),
         (x0, y0 + r, x0 + k, y0 + k, x0 + r, y0),
     ]
-    items: list[str] = []
+    items = []
     for sx, sy, ex, ey in lines:
         uid = str(uuid.uuid4())
         items.append(
@@ -404,7 +523,79 @@ def _format_edge_cuts(outline: dict[str, Any]) -> list[str]:
             f'\t\t(uuid "{uid}")\n'
             f"\t)"
         )
+    if cutouts:
+        items.extend(_format_cutout_items(cutouts, sw))
     return items
+
+
+def _resolve_zone_points(zone_spec: dict[str, Any], fallback_bbox: dict[str, float] | None = None) -> list[tuple[float, float]]:
+    """Extract zone polygon vertices from `points`, `min_x..max_y`, `x/y/width/height`, or `fallback_bbox`."""
+    if "points" in zone_spec and zone_spec["points"]:
+        return [(float(p[0]), float(p[1])) for p in zone_spec["points"]]
+    if all(k in zone_spec for k in ("min_x", "min_y", "max_x", "max_y")):
+        x0, y0 = float(zone_spec["min_x"]), float(zone_spec["min_y"])
+        x1, y1 = float(zone_spec["max_x"]), float(zone_spec["max_y"])
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    if "width" in zone_spec and "height" in zone_spec:
+        x0 = float(zone_spec.get("x", 0.0))
+        y0 = float(zone_spec.get("y", 0.0))
+        w = float(zone_spec["width"])
+        h = float(zone_spec["height"])
+        return [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
+    if fallback_bbox is not None:
+        inset = float(zone_spec.get("inset_mm", 0.3))
+        x0 = float(fallback_bbox["min_x"]) + inset
+        y0 = float(fallback_bbox["min_y"]) + inset
+        x1 = float(fallback_bbox["max_x"]) - inset
+        y1 = float(fallback_bbox["max_y"]) - inset
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    raise ValueError("Zone spec requires 'width'+'height', 'min_x/min_y/max_x/max_y', or 'points'.")
+
+
+def _format_keepout_zone(zone_spec: dict[str, Any], fallback_bbox: dict[str, float] | None = None) -> str:
+    """Generate a KiCad 10 `(zone ... (keepout ...))` rule area block for RF antennas, inductors, or HV isolation."""
+    uid = str(uuid.uuid4())
+    pts = _resolve_zone_points(zone_spec, fallback_bbox=fallback_bbox)
+    xy_str = " ".join(f"(xy {round(px, 4):g} {round(py, 4):g})" for px, py in pts)
+    layers = zone_spec.get("layers")
+    if isinstance(layers, list) and layers:
+        lyr_line = "\t\t(layers " + " ".join(f'"{lyr}"' for lyr in layers) + ")"
+    else:
+        single_lyr = str(zone_spec.get("layer", "*.Cu"))
+        lyr_line = f'\t\t(layers "{single_lyr}")' if "*" in single_lyr or "&" in single_lyr else f'\t\t(layer "{single_lyr}")'
+    name = str(zone_spec.get("name", "Keepout")).replace('"', "'")
+    ko = zone_spec.get("keepout") if isinstance(zone_spec.get("keepout"), dict) else {}
+
+    def _ko_val(key: str, default_disallow: bool) -> str:
+        disallow = bool(ko.get(key, zone_spec.get(f"disallow_{key}", default_disallow)))
+        return "not_allowed" if disallow else "allowed"
+
+    return (
+        f"\t(zone\n"
+        f"\t\t(net 0)\n"
+        f'\t\t(net_name "")\n'
+        f"{lyr_line}\n"
+        f'\t\t(uuid "{uid}")\n'
+        f'\t\t(name "{name}")\n'
+        f"\t\t(hatch edge 0.5)\n"
+        f"\t\t(connect_pads (clearance 0))\n"
+        f"\t\t(min_thickness 0.25)\n"
+        f"\t\t(filled_areas_thickness no)\n"
+        f"\t\t(keepout\n"
+        f"\t\t\t(tracks {_ko_val('tracks', True)})\n"
+        f"\t\t\t(vias {_ko_val('vias', True)})\n"
+        f"\t\t\t(pads {_ko_val('pads', False)})\n"
+        f"\t\t\t(copperpour {_ko_val('copperpour', True)})\n"
+        f"\t\t\t(footprints {_ko_val('footprints', False)})\n"
+        f"\t\t)\n"
+        f"\t\t(fill (thermal_gap 0.5) (thermal_bridge_width 0.5))\n"
+        f"\t\t(polygon\n"
+        f"\t\t\t(pts\n"
+        f"\t\t\t\t{xy_str}\n"
+        f"\t\t\t)\n"
+        f"\t\t)\n"
+        f"\t)"
+    )
 
 
 def _format_zone(
@@ -413,51 +604,57 @@ def _format_zone(
     net_name: str,
     fallback_bbox: dict[str, float] | None = None,
 ) -> str:
-    """Generate a KiCad 10 copper `(zone ...)` S-expression block.
+    """Generate a KiCad 10 copper `(zone ...)` or keepout `(zone ... (keepout ...))` S-expression block."""
+    if zone_spec.get("keepout") is not None or str(zone_spec.get("kind", "")).lower() == "keepout":
+        return _format_keepout_zone(zone_spec, fallback_bbox=fallback_bbox)
 
-    Supports `points`, `min_x/min_y/max_x/max_y`, `x/y/width/height`, or falls back to `fallback_bbox`.
-    """
     uid = str(uuid.uuid4())
     layer = str(zone_spec.get("layer", "B.Cu"))
     clearance = float(zone_spec.get("clearance_mm", 0.3))
     min_thick = float(zone_spec.get("min_thickness_mm", 0.25))
     thermal_gap = float(zone_spec.get("thermal_gap_mm", 0.5))
     thermal_bridge = float(zone_spec.get("thermal_bridge_mm", 0.5))
+    priority = int(zone_spec.get("priority", 0))
+    connect_mode = str(zone_spec.get("connect_pads", "thermal")).strip().lower()
+    island_mode = str(zone_spec.get("island_removal_mode", "")).strip().lower()
+    min_island = float(zone_spec.get("min_island_area_mm2", 10.0))
 
-    if "points" in zone_spec and zone_spec["points"]:
-        pts = [(float(p[0]), float(p[1])) for p in zone_spec["points"]]
-    elif all(k in zone_spec for k in ("min_x", "min_y", "max_x", "max_y")):
-        x0, y0 = float(zone_spec["min_x"]), float(zone_spec["min_y"])
-        x1, y1 = float(zone_spec["max_x"]), float(zone_spec["max_y"])
-        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    elif "width" in zone_spec and "height" in zone_spec:
-        x0 = float(zone_spec.get("x", 0.0))
-        y0 = float(zone_spec.get("y", 0.0))
-        w = float(zone_spec["width"])
-        h = float(zone_spec["height"])
-        pts = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
-    elif fallback_bbox is not None:
-        inset = float(zone_spec.get("inset_mm", 0.3))
-        x0 = float(fallback_bbox["min_x"]) + inset
-        y0 = float(fallback_bbox["min_y"]) + inset
-        x1 = float(fallback_bbox["max_x"]) - inset
-        y1 = float(fallback_bbox["max_y"]) - inset
-        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    else:
-        raise ValueError("Zone spec requires 'width'+'height', 'min_x/min_y/max_x/max_y', or 'points'.")
-
+    pts = _resolve_zone_points(zone_spec, fallback_bbox=fallback_bbox)
     xy_str = " ".join(f"(xy {round(px, 4):g} {round(py, 4):g})" for px, py in pts)
+
+    if connect_mode in ("solid", "yes", "full"):
+        conn_line = f"\t\t(connect_pads yes (clearance {clearance:g}))"
+    elif connect_mode in ("none", "no"):
+        conn_line = f"\t\t(connect_pads no (clearance {clearance:g}))"
+    else:
+        conn_line = f"\t\t(connect_pads (clearance {clearance:g}))"
+
+    extra_lines: list[str] = []
+    if priority > 0:
+        extra_lines.append(f"\t\t(priority {priority})")
+    if zone_spec.get("name"):
+        extra_lines.append(f'\t\t(name "{str(zone_spec["name"]).replace(chr(34), chr(39))}")')
+
+    island_clause = ""
+    if island_mode == "never":
+        island_clause = " (island_removal_mode 1)"
+    elif island_mode == "below_area":
+        island_clause = f" (island_removal_mode 2) (island_area_min {min_island:g})"
+    elif island_mode == "always":
+        island_clause = " (island_removal_mode 0)"
+
+    extra_str = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
     return (
         f"\t(zone\n"
         f"\t\t(net {int(net_id)})\n"
         f'\t\t(net_name "{net_name}")\n'
         f'\t\t(layer "{layer}")\n'
-        f'\t\t(uuid "{uid}")\n'
+        f'\t\t(uuid "{uid}"){extra_str}\n'
         f"\t\t(hatch edge 0.5)\n"
-        f"\t\t(connect_pads (clearance {clearance:g}))\n"
+        f"{conn_line}\n"
         f"\t\t(min_thickness {min_thick:g})\n"
         f"\t\t(filled_areas_thickness no)\n"
-        f"\t\t(fill yes (thermal_gap {thermal_gap:g}) (thermal_bridge_width {thermal_bridge:g}))\n"
+        f"\t\t(fill yes (thermal_gap {thermal_gap:g}) (thermal_bridge_width {thermal_bridge:g}){island_clause})\n"
         f"\t\t(polygon\n"
         f"\t\t\t(pts\n"
         f"\t\t\t\t{xy_str}\n"
@@ -547,11 +744,47 @@ def _flip_footprint_block(block: str, target_layer: str) -> str:
         return f'"{layer_swap.get(val, val)}"'
 
     body = re.sub(r'"([FB]\.(?:Cu|SilkS|Silkscreen|Mask|Paste|CrtYd|Courtyard|Fab))"', _swap_layers_token, body)
+
+    def _mirror_coord_and_angle(m: re.Match[str]) -> str:
+        """Mirror X coordinate and invert optional local rotation angle."""
+        tag, xs, ys, ang_s = m.group(1), m.group(2), m.group(3), m.group(4)
+        nx = -float(xs)
+        ny = float(ys)
+        if ang_s is not None:
+            nang = (-float(ang_s)) % 360.0
+            return f"({tag} {nx:g} {ny:g} {nang:g})"
+        return f"({tag} {nx:g} {ny:g})"
+
     body = re.sub(
-        r"\((at|start|end|mid|center|xy)\s+([-\d.]+)\s+([-\d.]+)",
-        lambda m: f"({m.group(1)} {-float(m.group(2)):g} {float(m.group(3)):g}",
+        r"\((at|start|end|mid|center|xy)\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)",
+        _mirror_coord_and_angle,
         body,
     )
+
+    if target_layer == "B.Cu":
+        wrapped = f"(root\n{body}\n)"
+        prop_spans = _extract_top_level_blocks(wrapped, {"property", "fp_text"})
+        if prop_spans:
+            b_parts: list[str] = []
+            b_last = 0
+            for ps, pe, _pt, pblk in prop_spans:
+                upd_p = pblk
+                if '"B.SilkS"' in upd_p or '"B.Silkscreen"' in upd_p or '"B.Fab"' in upd_p:
+                    if "(justify" in upd_p:
+                        if "mirror" not in upd_p:
+                            upd_p = re.sub(r"\(justify\s+([^)]*)\)", r"(justify \1 mirror)", upd_p, count=1)
+                    else:
+                        upd_p = re.sub(r"(\(effects\b)", r"\1 (justify mirror)", upd_p, count=1)
+                b_parts.append(wrapped[b_last:ps])
+                b_parts.append(upd_p)
+                b_last = pe
+            b_parts.append(wrapped[b_last:])
+            rebuilt = "".join(b_parts)
+            body = rebuilt[len("(root\n") : -len("\n)")]
+    else:
+        body = re.sub(r"\s*\(justify\s+mirror\)", "", body)
+        body = re.sub(r"\(justify\s+([^)]*?)\s+mirror\)", r"(justify \1)", body)
+
     return hdr + body
 
 
@@ -1306,8 +1539,9 @@ def edit_pcb_traces(
     buses: list[dict[str, Any]] | None = None,
     clear_all: bool = False,
     dry_run: bool = False,
+    add_arcs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Safely add or remove copper `(segment ...)`, `(via ...)`, and multi-pad `buses` with validated net IDs."""
+    """Safely add or remove copper `(segment ...)`, `(arc ...)`, `(via ...)`, and multi-pad `buses` with validated net IDs."""
     source, dest, lock_info = _resolve_target_and_output(pcb_path, output_path, suffix="_traces")
     text = source.read_text(encoding="utf-8")
     name_to_id, id_to_name, uses_int_ids = _parse_net_map(text)
@@ -1382,6 +1616,18 @@ def edit_pcb_traces(
         new_blocks.append(_format_segment(sx, sy, ex, ey, width, layer, ntok))
         added_seg_count += 1
 
+    added_arc_count = 0
+    for arc in add_arcs or []:
+        sx, sy = float(arc["start"][0]), float(arc["start"][1])
+        mx, my = float(arc["mid"][0]), float(arc["mid"][1])
+        ex, ey = float(arc["end"][0]), float(arc["end"][1])
+        width = float(arc.get("width", 0.3))
+        layer = str(arc.get("layer", "F.Cu"))
+        nid = _resolve_net_id(arc["net"], name_to_id, id_to_name)
+        ntok = _format_net_token(nid, id_to_name, uses_int_ids)
+        new_blocks.append(_format_arc(sx, sy, mx, my, ex, ey, width, layer, ntok))
+        added_arc_count += 1
+
     added_via_count = 0
     for via in add_vias or []:
         vx, vy = float(via["at"][0]), float(via["at"][1])
@@ -1406,6 +1652,7 @@ def edit_pcb_traces(
         "removed_segments": removed_segments,
         "removed_vias": removed_vias,
         "added_segments": added_seg_count,
+        "added_arcs": added_arc_count,
         "added_vias": added_via_count,
         "lock_files": lock_info.get("lock_files", []),
     }
@@ -2611,3 +2858,311 @@ def autoroute_pcb_nets(
         "added_vias": write_res["added_vias"],
         "lock_files": write_res["lock_files"],
     }
+
+
+def edit_pcb_zones(
+    pcb_path: str,
+    add_copper: list[dict[str, Any]] | None = None,
+    add_keepout: list[dict[str, Any]] | None = None,
+    remove_filter: dict[str, Any] | None = None,
+    output_path: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Add or remove KiCad 10 copper pour zones (`priority`, `solid`/`thermal`) and `keepout` rule areas."""
+    source, dest, lock_info = _resolve_target_and_output(pcb_path, output_path, suffix="_zones")
+    text = source.read_text(encoding="utf-8")
+    name_to_id, id_to_name, uses_int_ids = _parse_net_map(text)
+
+    removed_zones = 0
+    if remove_filter:
+        rm_net = remove_filter.get("net")
+        rm_layer = remove_filter.get("layer")
+        rm_name = remove_filter.get("name")
+        rm_keepout_only = bool(remove_filter.get("keepout_only", False))
+        rm_all = bool(remove_filter.get("all", False))
+        blocks = _extract_top_level_blocks(text, {"zone"})
+        kept: list[str] = []
+        last = 0
+        for s_i, e_i, _tag, blk in blocks:
+            match = rm_all
+            if not match:
+                is_ko = "(keepout" in blk
+                if rm_keepout_only and not is_ko:
+                    match = False
+                else:
+                    ok = True
+                    if rm_net is not None:
+                        m_zn = re.search(r'\(net_name\s+"([^"]*)"\)', blk)
+                        ok = ok and bool(m_zn and m_zn.group(1) == str(rm_net))
+                    if rm_layer is not None:
+                        ok = ok and (f'"{rm_layer}"' in blk)
+                    if rm_name is not None:
+                        ok = ok and (f'(name "{rm_name}")' in blk)
+                    match = ok and (rm_net is not None or rm_layer is not None or rm_name is not None or rm_keepout_only)
+            if match:
+                kept.append(text[last:s_i].rstrip("\t"))
+                if kept[-1].endswith("\n"):
+                    kept[-1] = kept[-1][:-1]
+                last = e_i
+                removed_zones += 1
+        kept.append(text[last:])
+        text = "".join(kept)
+
+    fallback_bbox = pcb_inspector._extract_board_bbox(pcb_inspector._parse_sexpr(text))
+    new_blocks: list[str] = []
+    added_copper = 0
+    for zspec in add_copper or []:
+        znet = str(zspec.get("net", "GND"))
+        if znet not in name_to_id and not uses_int_ids:
+            new_id = max(id_to_name, default=0) + 1
+            name_to_id[znet] = new_id
+            id_to_name[new_id] = znet
+        zid = _resolve_net_id(znet, name_to_id, id_to_name)
+        new_blocks.append(_format_zone(zspec, zid, id_to_name[zid], fallback_bbox=fallback_bbox))
+        added_copper += 1
+
+    added_keepout = 0
+    for kspec in add_keepout or []:
+        spec = dict(kspec)
+        spec["kind"] = "keepout"
+        new_blocks.append(_format_keepout_zone(spec, fallback_bbox=fallback_bbox))
+        added_keepout += 1
+
+    final_text = _insert_before_board_end(text, new_blocks)
+    write_meta = _safe_write_pcb(text, dest, final_text, dry_run=dry_run)
+    return {
+        "status": "dry_run" if dry_run else ("ok" if dest == source else "ok_staged"),
+        "source_pcb": str(source),
+        "saved_path": str(dest),
+        "modified_in_place": (not dry_run) and (dest == source),
+        "backup_path": write_meta.get("backup_path"),
+        **({"diff_summary": write_meta["diff_summary"]} if dry_run else {}),
+        "removed_zones": removed_zones,
+        "added_copper_zones": added_copper,
+        "added_keepout_zones": added_keepout,
+        "lock_files": lock_info.get("lock_files", []),
+    }
+
+
+def add_via_stitching(
+    pcb_path: str,
+    net: str = "GND",
+    mode: str = "grid",
+    spacing_mm: float = 3.0,
+    edge_inset_mm: float = 1.5,
+    clearance_mm: float = 0.35,
+    via_size_mm: float = 0.6,
+    via_drill_mm: float = 0.3,
+    target_ref: str = "",
+    target_pad: str = "",
+    area_bbox: dict[str, float] | None = None,
+    output_path: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Generate collision-checked GND stitching vias (`grid` or `perimeter`) or QFN/LDO `thermal_pad` via arrays."""
+    try:
+        from core.rule_engine import _extract_keepout_zones, _point_in_polygon
+    except ImportError:
+        from .core.rule_engine import _extract_keepout_zones, _point_in_polygon
+
+    resolved, tree = pcb_inspector._parse_pcb_file(pcb_path)
+    net_map = pcb_inspector._extract_net_map(tree)
+    _, all_pads = pcb_inspector._parse_footprints_and_pads(tree, net_map)
+    segments = pcb_inspector._extract_segments(tree, net_map)
+    existing_vias = pcb_inspector._extract_vias(tree, net_map)
+    keepouts = _extract_keepout_zones(tree)
+    board_bbox = pcb_inspector._extract_board_bbox(tree)
+    if not board_bbox:
+        return {"status": "error", "error": "Board has no Edge.Cuts outline for via stitching."}
+
+    via_r = via_size_mm * 0.5
+    norm_mode = mode.strip().lower()
+    candidates: list[tuple[float, float]] = []
+
+    if norm_mode == "thermal_pad":
+        pad_match = None
+        for p in all_pads:
+            if target_ref and p["reference"] != target_ref:
+                continue
+            if target_pad and str(p["pad_number"]) != str(target_pad):
+                continue
+            if not target_pad and max(float(p["size_x"]), float(p["size_y"])) < 1.8:
+                continue
+            pad_match = p
+            break
+        if pad_match is None:
+            return {"status": "error", "error": f"No thermal pad found for ref='{target_ref}', pad='{target_pad}'."}
+        if pad_match.get("net"):
+            net = str(pad_match["net"])
+        px, py = float(pad_match["x"]), float(pad_match["y"])
+        hw = max(0.0, float(pad_match["size_x"]) * 0.5 - via_r - 0.15)
+        hh = max(0.0, float(pad_match["size_y"]) * 0.5 - via_r - 0.15)
+        pitch = max(via_size_mm + 0.35, min(spacing_mm, 1.5))
+        cols = max(1, int(math.floor((2 * hw) / pitch)) + 1)
+        rows = max(1, int(math.floor((2 * hh) / pitch)) + 1)
+        x0 = px - (cols - 1) * pitch * 0.5
+        y0 = py - (rows - 1) * pitch * 0.5
+        for r_i in range(rows):
+            for c_i in range(cols):
+                candidates.append((round(x0 + c_i * pitch, 3), round(y0 + r_i * pitch, 3)))
+    else:
+        bx = area_bbox or {
+            "min_x": float(board_bbox["min_x"]) + edge_inset_mm,
+            "min_y": float(board_bbox["min_y"]) + edge_inset_mm,
+            "max_x": float(board_bbox["max_x"]) - edge_inset_mm,
+            "max_y": float(board_bbox["max_y"]) - edge_inset_mm,
+        }
+        x0, y0, x1, y1 = float(bx["min_x"]), float(bx["min_y"]), float(bx["max_x"]), float(bx["max_y"])
+        step = max(1.0, float(spacing_mm))
+        if norm_mode == "perimeter":
+            xs = [round(x0 + i * step, 3) for i in range(max(1, int((x1 - x0) / step) + 1))]
+            ys = [round(y0 + i * step, 3) for i in range(max(1, int((y1 - y0) / step) + 1))]
+            for x in xs:
+                candidates.append((x, round(y0, 3)))
+                candidates.append((x, round(y1, 3)))
+            for y in ys[1:-1]:
+                candidates.append((round(x0, 3), y))
+                candidates.append((round(x1, 3), y))
+        else:
+            nx = max(1, int((x1 - x0) / step) + 1)
+            ny = max(1, int((y1 - y0) / step) + 1)
+            for ix in range(nx):
+                for iy in range(ny):
+                    candidates.append((round(x0 + ix * step, 3), round(y0 + iy * step, 3)))
+
+    def _is_clear(vx: float, vy: float) -> bool:
+        for ko in keepouts:
+            if ko["flags"].get("vias") and _point_in_polygon(vx, vy, ko["polygon"]):
+                return False
+        for ev in existing_vias:
+            min_d = via_r + float(ev.get("size", 0.6)) * 0.5 + clearance_mm
+            if math.hypot(vx - float(ev["x"]), vy - float(ev["y"])) < min_d:
+                return False
+        for seg in segments:
+            if str(seg.get("net", "")) == net:
+                continue
+            min_d = via_r + float(seg.get("width", 0.25)) * 0.5 + clearance_mm
+            if _point_to_seg_dist(vx, vy, float(seg["x1"]), float(seg["y1"]), float(seg["x2"]), float(seg["y2"])) < min_d:
+                return False
+        if norm_mode != "thermal_pad":
+            for pad in all_pads:
+                pr = max(float(pad.get("size_x", 1.0)), float(pad.get("size_y", 1.0))) * 0.5
+                min_d = via_r + pr + clearance_mm
+                if math.hypot(vx - float(pad["x"]), vy - float(pad["y"])) < min_d:
+                    return False
+        return True
+
+    vias_to_add: list[dict[str, Any]] = []
+    placed_pts: list[tuple[float, float]] = []
+    for vx, vy in candidates:
+        if any(math.hypot(vx - px, vy - py) < via_size_mm + clearance_mm for px, py in placed_pts):
+            continue
+        if _is_clear(vx, vy):
+            placed_pts.append((vx, vy))
+            vias_to_add.append({
+                "at": [vx, vy],
+                "size": via_size_mm,
+                "drill": via_drill_mm,
+                "layers": ["F.Cu", "B.Cu"],
+                "net": net,
+            })
+
+    if not vias_to_add:
+        return {
+            "status": "ok",
+            "mode": norm_mode,
+            "net": net,
+            "added_vias": 0,
+            "candidates_tested": len(candidates),
+            "saved_path": str(resolved),
+        }
+
+    res = edit_pcb_traces(
+        pcb_path=str(resolved),
+        add_vias=vias_to_add,
+        output_path=output_path,
+        dry_run=dry_run,
+    )
+    res["mode"] = norm_mode
+    res["net"] = net
+    res["candidates_tested"] = len(candidates)
+    return res
+
+
+def route_differential_pair(
+    pcb_path: str,
+    net_p: str,
+    net_n: str,
+    waypoints: list[list[float]],
+    width_mm: float = 0.20,
+    gap_mm: float = 0.18,
+    layer: str = "F.Cu",
+    output_path: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Route a coupled differential pair along centerline `waypoints` with exact symmetric spacing and skew report."""
+    if len(waypoints) < 2:
+        return {"status": "error", "error": "route_differential_pair requires at least 2 centerline waypoints."}
+
+    half_pitch = (float(width_mm) + float(gap_mm)) * 0.5
+    pts = [(float(w[0]), float(w[1])) for w in waypoints]
+
+    def _offset_poly(sign: float) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        n = len(pts)
+        for i in range(n):
+            if i == 0:
+                dx, dy = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+                L = math.hypot(dx, dy) or 1.0
+                nx, ny = -dy / L, dx / L
+                out.append((round(pts[0][0] + sign * half_pitch * nx, 4), round(pts[0][1] + sign * half_pitch * ny, 4)))
+            elif i == n - 1:
+                dx, dy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+                L = math.hypot(dx, dy) or 1.0
+                nx, ny = -dy / L, dx / L
+                out.append((round(pts[-1][0] + sign * half_pitch * nx, 4), round(pts[-1][1] + sign * half_pitch * ny, 4)))
+            else:
+                d1x, d1y = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+                d2x, d2y = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+                L1, L2 = math.hypot(d1x, d1y) or 1.0, math.hypot(d2x, d2y) or 1.0
+                n1x, n1y = -d1y / L1, d1x / L1
+                n2x, n2y = -d2y / L2, d2x / L2
+                bx, by = n1x + n2x, n1y + n2y
+                bL = math.hypot(bx, by)
+                if bL < 1e-6:
+                    bx, by = n1x, n1y
+                    scale = half_pitch
+                else:
+                    bx, by = bx / bL, by / bL
+                    dot = max(0.35, bx * n1x + by * n1y)
+                    scale = half_pitch / dot
+                out.append((round(pts[i][0] + sign * scale * bx, 4), round(pts[i][1] + sign * scale * by, 4)))
+        return out
+
+    p_pts = _offset_poly(+1.0)
+    n_pts = _offset_poly(-1.0)
+
+    segs: list[dict[str, Any]] = []
+    len_p = 0.0
+    len_n = 0.0
+    for (x1, y1), (x2, y2) in zip(p_pts, p_pts[1:]):
+        len_p += math.hypot(x2 - x1, y2 - y1)
+        segs.append({"start": [x1, y1], "end": [x2, y2], "width": width_mm, "layer": layer, "net": net_p})
+    for (x1, y1), (x2, y2) in zip(n_pts, n_pts[1:]):
+        len_n += math.hypot(x2 - x1, y2 - y1)
+        segs.append({"start": [x1, y1], "end": [x2, y2], "width": width_mm, "layer": layer, "net": net_n})
+
+    res = edit_pcb_traces(
+        pcb_path=pcb_path,
+        add_segments=segs,
+        output_path=output_path,
+        dry_run=dry_run,
+    )
+    res["net_p"] = net_p
+    res["net_n"] = net_n
+    res["length_p_mm"] = round(len_p, 3)
+    res["length_n_mm"] = round(len_n, 3)
+    res["skew_mm"] = round(abs(len_p - len_n), 3)
+    res["width_mm"] = width_mm
+    res["gap_mm"] = gap_mm
+    return res

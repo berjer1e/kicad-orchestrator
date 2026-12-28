@@ -1,12 +1,12 @@
 {
   "name": "kicad-orchestrator",
   "displayName": "KiCad Orchestrator",
-  "version": "0.7.0",
-  "description": "Host-agnostic KiCad 10 workflow: MCP backend plus Skills/Swarm coordinator with deterministic single-agent fallback, embedded schematic generation, netlists, PCB routing, ERC/DRC, mechanical checks, and manufacturing exports.",
+  "version": "1.0.0",
+  "description": "AI-first KiCad 10 hardware design suite (15 MCP tools) with Dual Backend (Headless S-expr/kicad-cli + Live KiCad 10 IPC API), verified circuit blocks, SI/PI/thermal/HV calculators, LCSC/EasyEDA importer, true headless F8 sync, 2.5D placement, keepouts, diff pairs, via stitching, RuleEngine audits, Vision-in-the-Loop crops, and full KiCad 10 manufacturing exports.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Запусти kicad-orchestrator для BOM-специфікації або KiCad-проєкту: проведи Design QA Gate, розбери компоненти, згенеруй модулі та перевір плату через kicad-cli",
-    "Проведи повний аудит .kicad_pcb: IPC-2221 товщина/neck-down/ΔU доріжок, нерозведені GND-пади, мезанін Z-зазори/стійки, lock-файли та schematic-parity DRC",
-    "Згенеруй точні футпрінти і символи для Mini560 (THT та SMD 15x18), перерахуй зони та експортуй Gerber, Drill, STEP, SVG і PDF"
+    "Спроєктуй 4-шарову плату в KiCad 10 від ідеї до прототипу: додай блоки USB-C + Buck DC-DC + MCU, прорахуй імпеданс/струм, синхронізуй схему в PCB, розстав і розведи з 0 DRC",
+    "Проведи повний RuleEngine-аудит .kicad_pcb (IPC-2221, ΔU, decoupling, keepout, return path, diff-pair skew, 2.5D мезоніни) та виправ знайдені проблеми транзакційно",
+    "Імпортуй компонент за LCSC ID, зроби JLCPCB preflight BOM (Basic vs Extended), заший GND via-stitching і експортуй Gerber, Drill, POS, BOM, STEP та збільшені crop-види"
   ]
 }

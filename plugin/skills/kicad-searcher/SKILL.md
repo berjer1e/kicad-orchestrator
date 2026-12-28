@@ -1,22 +1,18 @@
 ---
 name: kicad-searcher
 description: >-
-  Hardware component, datasheet, and KiCad 10 library researcher. Use when verifying
-  MPN/LCSC parts, pinouts, mechanical dimensions, connector pitch/keying, 3D Z-heights,
-  or finding/installing existing .kicad_mod and .kicad_sym assets.
+  Hardware component, datasheet, JLCPCB/LCSC catalog, EasyEDA importer, and BOM supply-chain preflight specialist.
 ---
 
-# KiCad Searcher (Parts, Datasheets & Libraries)
+# KiCad Searcher (Parts, LCSC Import & BOM Preflight)
 
-Verify exact electrical and mechanical specs before generating schematics or layouts. Never guess pinouts, pitches, or dimensions.
+Verify exact electrical, mechanical, and stock specs before generating schematics or layouts.
 
-## Workflow
-1. **Part & Library Lookup First:**
-   - Call `module(action="lookup_part", query="<MPN_or_part>", project_dir="<dir>", online=True, datasheet_path="<optional_pdf>")` to query JLCPCB/LCSC (`lcsc`, `mpn`, `package`, `datasheet_url`, `stock`) and local KiCad libraries in one call.
-   - Call `module(action="search", query=..., kind="both", project_dir=...)` to locate exact `Lib:Item` IDs on disk.
-2. **Import & Register External Assets:**
-   - If a verified `.kicad_mod` or `.kicad_sym` is downloaded or local, install it via `module(action="install", source="<file_or_url>", project_dir="<dir>", lib_name="Project_Local")` — this verifies via `kicad-cli` and registers `${KIPRJMOD}` in `fp-lib-table`/`sym-lib-table`.
-3. **Mechanical & Electrical Checklist (return compact table):**
-   - **Electrical:** `Vdd`, `Imax`, required decoupling (`100 nF`), pull-ups (`I2C`), ESD/protection.
-   - **Connectors (`J*`):** `vertical` vs `right_angle`, `THT` vs `SMD`, `pitch_mm`, keying/polarization, current rating.
-   - **Modules / Stacking:** full overhanging board `width x height` (not just `PinSocket` width), `estimated_height_mm` (3D Z-height), standoff keepouts (`M2.5 >= 5.5 mm`, `M3 >= 6.5 mm`), RF/inductor no-copper zones.
+1. **Lookup & Local Search:**
+   - `module(action="lookup_part", query="<MPN_or_LCSC>", project_dir="<dir>", online=True, datasheet_path="<optional>")`
+   - `module(action="search", query=..., kind="both", project_dir=...)`
+2. **Import & Register:**
+   - Import verified LCSC parts directly into `${KIPRJMOD}` via `module(action="install_lcsc", lcsc_id="C165948", project_dir=...)`.
+   - Or import external `.kicad_mod`/`.kicad_sym` via `module(action="install")` (safely merges symbols into `Project_Local.kicad_sym`).
+3. **Supply-Chain Pre-Flight:**
+   - Run `module(action="preflight_bom", source="<pcb_or_sch>")` to check JLCPCB stock, unit cost, missing LCSC codes, and `Basic` vs `Extended` feeder fees.

@@ -1,42 +1,48 @@
 ---
 name: kicad-orchestrator
 description: >-
-  Master coordinator for KiCad 10 hardware design workflows via kicad-orchestrator_kicad_mcp.
-  Activate whenever the user submits a hardware BOM/spec or existing KiCad project
-  (.kicad_sch, .kicad_pcb) to design, fix, audit, route, validate, or export a PCB end-to-end.
+  Master coordinator for KiCad 10 hardware design workflows via kicad-orchestrator_kicad_mcp (15 tools).
+  Activate whenever the user submits a hardware idea, BOM/spec, or existing KiCad project
+  (.kicad_sch, .kicad_pcb) to design, calculate, simulate, fix, audit, route, validate, or export a PCB end-to-end.
 ---
 
-# KiCad Orchestrator (5-Stage Pipeline)
+# KiCad Orchestrator v1.0 (15 AI-First MCP Tools, Headless + Live IPC)
 
-Coordinate KiCad 10 board design using the **10 unified MCP tools** (`kicad-orchestrator_kicad_mcp` or `mcp_server/run_tool.py`). Never call `list_resources` (tool-only server) and never `import pcbnew`.
+Coordinate KiCad 10 board design using the **15 focused MCP tools** (`kicad-orchestrator_kicad_mcp` or `mcp_server/run_tool.py`). Never call `list_resources` and never `import pcbnew`.
 
 ## Core Rules
-- **Single-Board No-Swarm:** Handle single-board workflows sequentially in one context; reuse `<project_dir>/output/state_summary.json` instead of re-dumping full reports.
-- **Lock Safety:** Run `run_validations(target_path, validation_type="locks")` before edits. Respect `.lck` files (`ok_staged`) and `dry_run=True` previews.
-- **Protected Analog THT:** Never replace `protected_analog_tht_refs` with SMD unless the user explicitly approves.
-- **Library-First:** Always prefer native/project KiCad libraries over generating new footprints/symbols.
+- **Single-Board No-Swarm:** Handle single-board workflows sequentially in one context; reuse `<project_dir>/output/state_summary.json`.
+- **Transactional Safety:** Take `project(action="snapshot")` before risky layout/routing experiments and `project(action="rollback")` if metrics degrade. Always check `run_validations(validation_type="locks")` and `backend_status`.
+- **Dual Backend:** Headless S-expr + `kicad-cli` is the deterministic default (RL/CI); when KiCad 10 GUI has the target `.kicad_pcb` open with IPC enabled, `pcb_layout`/`pcb_zones`/`pcb_traces` automatically use live `kipy` commits (`Ctrl+Z` undoable).
+- **Protected Analog THT:** Never replace `protected_analog_tht_refs` with SMD unless explicitly approved.
+- **No Guessing Math:** Always use `calc_engineering` for 50/90/100 Ω impedance, IPC-2221 widths/ΔU, thermal via counts, HV creepage, and decoupling.
 
-## 5-Stage Pipeline
-1. **Parts & Libraries (`kicad-searcher`, `kicad-generator`)**
-   - `project(action="parse_bom")` & `project(action="decisions", decision_action="check"|"load")`
-   - `module(action="lookup_part", query=..., project_dir=...)` -> `module(action="search")` -> `module(action="install")` (`${KIPRJMOD}`) -> only if missing, `module(action="generate_custom")`.
-2. **Schematic & Sync**
-   - `schematic(action="create"|"append"|"remove")` using real KiCad `lib_id` (e.g., `Device:R`, `Amplifier_Operational:NE5532`, `power:GND`).
+## 5-Stage End-to-End Pipeline
+1. **Architecture, Parts & Calculators (`kicad-searcher`, `kicad-generator`)**
+   - `project(action="create", layers=2|4|6, stackup_preset="jlcpcb_4layer_7628"|"jlcpcb_4layer_3313"|...)` + `parse_bom` + `decisions`.
+   - `calc_engineering(calc_type="impedance"|"trace_current"|"thermal_vias"|"creepage"|"decoupling", params={...})`.
+   - `module(action="lookup_part"|"search"|"install"|"install_lcsc"|"generate_custom"|"preflight_bom")`.
+2. **Schematic, Circuit Blocks & SPICE**
+   - `circuit_block(action="list"|"insert")` for verified subcircuits (`usb_c_power_esd`, `buck_dcdc`, `ldo_reg`, `mcu_min_system`, `i2c_pullups`, `rs485_transceiver`, `reverse_polarity_pmos`).
+   - `schematic(action="read"|"create"|"append"|"remove"|"add_power"|"add_no_connect"|"add_subsheet")` with real KiCad `lib_id`, `LCSC`/`MPN`, multi-`unit`.
+   - `spice_sim(analysis="op"|"ac"|"tran")` for analog/filter/power verification.
    - `run_validations(sch_path, validation_type="erc", compact=True)` -> must reach `0` errors.
-   - `pcb_nets(action="sync_from_schematic", pcb_path=..., sch_path=...)`.
-3. **Safe Placement (`kicad-tracer`)**
-   - `pcb_layout(action="auto_place"|"snap_edges"|"optimize_orientations"|"resolve_collisions", pcb_path=..., dry_run=True|False)` (auto-protects `H*`, locked parts, and `protected_analog_tht_refs`).
-4. **Fab Rules & Routing**
+   - True headless F8 sync: `pcb_nets(action="sync_from_schematic", pcb_path=..., sch_path=..., place_missing_footprints=True)`.
+3. **Geometry, Keepouts & 2.5D Placement (`kicad-tracer`)**
+   - `pcb_layout(action="set_outline")` (rect/rounded/polygon/cutouts/slots), `add`/`update`/`remove`, `clean_silkscreen`.
+   - `pcb_zones(action="add_keepout")` under RF antennas, DC-DC inductors, and HV isolation; `add_copper` with `priority` and `connect_pads: solid|thermal`.
+   - `pcb_placement(action="place_relative"|"place_cluster"|"snap_edges"|"optimize_orientations"|"resolve_collisions"|"auto_place"|"add_standoffs")`.
+4. **Netclasses, Routing & Stitching**
    - `pcb_nets(action="set_netclasses", preset="jlcpcb_2layer"|"jlcpcb_4layer"|"pcbway_2layer"|"pcbway_4layer", custom_rules=...)`.
-   - `pcb_traces(action="autoroute", router="auto", auto_fanout=True)` (4-layer auto-fanout + Specctra Freerouting + zone refill).
-5. **Audit, DRC & Manufacturing (`kicad-tester-converter`)**
-   - `pcb_audit(pcb_path, check="all")` + `run_validations(pcb_path, validation_type="drc", schematic_parity=True, compact=True, errors_only=True)`.
-   - `export_project`: `gerbers`, `drill`, `jlcpcb_bom_cpl`, `step`, `pcb_svg`, `3d`. Visually inspect `3d`/`pcb_svg` before sign-off.
-   - Optional RL/SFT logging: pass `--record-trajectory` to `run_tool.py` (or `KICAD_MCP_TRAJECTORY_LOG=1`).
+   - `pcb_traces(action="route_diff_pair"|"via_stitch"|"fanout"|"autoroute"|"widen")` (power-plane-safe Specctra Freerouting + A* + thermal/GND via stitching) + `pcb_zones(action="refill")`.
+5. **RuleEngine Audit, DRC, Vision-in-the-Loop & Manufacturing (`kicad-tester-converter`)**
+   - `pcb_audit(pcb_path, check="all")` (IPC-2221, ΔU, 3V3/5V decoupling, keepouts, return path, diff-pair skew, 2.5D mezzanine).
+   - `run_validations(pcb_path, validation_type="drc", schematic_parity=True, compact=True, errors_only=True)`.
+   - `module(action="preflight_bom", source=pcb_path)` (JLCPCB Basic vs Extended + stock).
+   - `export_project`: `gerbers`, `drill`, `pos`, `bom`, `jlcpcb_bom_cpl`, `ipc2581`, `odb`, `step`, `glb`, `dxf`, `pcb_svg`, `sch_svg`, `sch_pdf`, `3d`, `crop_region`, `jobset`, `stats`.
 
 ## Engineering References (Read On Demand — Zero Idle Token Cost)
-Load only the relevant JSON file from `references/` when designing that subsystem:
-- `references/power_topologies.json` — 11 switching topologies (Buck, Boost, Buck-Boost, Flyback, Forward, 2-Transistor Forward, Push-Pull, Half/Full-Bridge, SEPIC, Cuk) + LDO.
-- `references/protection_and_components.json` — Spark gap, make-first/break-last, PPTC/fuses, TVS/Zener, P-MOSFET reverse polarity, component taxonomy.
-- `references/pcb_dfm_and_reliability.json` — Tombstoning/thermal reliefs, MLCC flex orientation, neck-down/teardrops, pad & via types.
-- `references/emc_rf_and_subcircuits.json` — Eddy currents/no-fill keepouts, PCB antennas, impedance/3W/return path, pull-ups, debounce, crystals, MOSFET drive, audio caps.
+- `references/power_topologies.json` — 11 switching topologies + LDO.
+- `references/protection_and_components.json` — Spark gap, PPTC, TVS, P-MOSFET reverse polarity.
+- `references/pcb_dfm_and_reliability.json` — Thermal reliefs, MLCC flex, neck-down/teardrops.
+- `references/emc_rf_and_subcircuits.json` — Keepouts, antennas, impedance/3W/return path, crystals.

@@ -590,3 +590,214 @@ def add_module_standoffs(
         "added_standoffs": added_meta,
         "edit_result": add_res,
     }
+
+
+def place_relative(
+    pcb_path: str,
+    ref: str,
+    anchor_ref: str,
+    anchor_pad: str = "",
+    side: str = "nearest_free",
+    distance_mm: float = 1.5,
+    align_rotation: bool = True,
+    min_clearance_mm: float = 0.35,
+    dry_run: bool = False,
+    output_path: str | None = None,
+) -> dict[str, Any]:
+    """Place `ref` at `distance_mm` relative to `anchor_ref` (or specific `anchor_pad`), collision-free and orientation-aligned."""
+    layout = pcb_inspector.inspect_pcb_layout(pcb_path, compact=False)
+    board_bbox = layout.get("board_bbox")
+    fp_by_ref = {str(fp["reference"]): fp for fp in layout.get("footprints", []) if fp.get("reference")}
+    if ref not in fp_by_ref:
+        return {"status": "error", "error": f"Target footprint '{ref}' not found on PCB."}
+    if anchor_ref not in fp_by_ref:
+        return {"status": "error", "error": f"Anchor footprint '{anchor_ref}' not found on PCB."}
+
+    target_fp = fp_by_ref[ref]
+    anchor_fp = fp_by_ref[anchor_ref]
+    tbox = target_fp["bbox"]
+    abox = anchor_fp["bbox"]
+    t_hw = (float(tbox["max_x"]) - float(tbox["min_x"])) * 0.5
+    t_hh = (float(tbox["max_y"]) - float(tbox["min_y"])) * 0.5
+    t_layer = str(target_fp.get("layer", "F.Cu"))
+
+    ax = (float(abox["min_x"]) + float(abox["max_x"])) * 0.5
+    ay = (float(abox["min_y"]) + float(abox["max_y"])) * 0.5
+    a_hw = (float(abox["max_x"]) - float(abox["min_x"])) * 0.5
+    a_hh = (float(abox["max_y"]) - float(abox["min_y"])) * 0.5
+
+    pad_xy: tuple[float, float] | None = None
+    if anchor_pad:
+        _, tree = pcb_inspector._parse_pcb_file(pcb_path)
+        nmap = pcb_inspector._extract_net_map(tree)
+        _, all_pads = pcb_inspector._parse_footprints_and_pads(tree, nmap)
+        for p in all_pads:
+            if str(p["reference"]) == anchor_ref and str(p["pad_number"]) == str(anchor_pad):
+                pad_xy = (float(p["x"]), float(p["y"]))
+                break
+
+    def _side_candidate(s: str, extra_dist: float) -> tuple[float, float]:
+        d = max(0.2, float(distance_mm)) + extra_dist
+        if pad_xy is not None:
+            px, py = pad_xy
+            if s == "north":
+                return (px, min(float(abox["min_y"]), py) - t_hh - d)
+            if s == "south":
+                return (px, max(float(abox["max_y"]), py) + t_hh + d)
+            if s == "west":
+                return (min(float(abox["min_x"]), px) - t_hw - d, py)
+            return (max(float(abox["max_x"]), px) + t_hw + d, py)
+        if s == "north":
+            return (ax, ay - a_hh - t_hh - d)
+        if s == "south":
+            return (ax, ay + a_hh + t_hh + d)
+        if s == "west":
+            return (ax - a_hw - t_hw - d, ay)
+        return (ax + a_hw + t_hw + d, ay)
+
+    other_boxes = [
+        (str(fp["reference"]), str(fp.get("layer", "F.Cu")), fp["bbox"])
+        for fp in layout.get("footprints", [])
+        if str(fp.get("reference", "")) != ref and fp.get("bbox")
+    ]
+
+    def _cand_clear(cx: float, cy: float, hw: float, hh: float) -> bool:
+        cand = {"min_x": cx - hw, "max_x": cx + hw, "min_y": cy - hh, "max_y": cy + hh}
+        if board_bbox:
+            if (
+                cand["min_x"] < float(board_bbox["min_x"]) + 0.3
+                or cand["max_x"] > float(board_bbox["max_x"]) - 0.3
+                or cand["min_y"] < float(board_bbox["min_y"]) + 0.3
+                or cand["max_y"] > float(board_bbox["max_y"]) - 0.3
+            ):
+                return False
+        for _oref, olyr, obox in other_boxes:
+            if olyr != t_layer:
+                continue
+            if _bbox_overlap_mtv(obox, cand, clearance=min_clearance_mm) is not None:
+                return False
+        return True
+
+    norm_side = side.strip().lower()
+    if norm_side in ("north", "top"):
+        sides_order = ["north", "east", "west", "south"]
+    elif norm_side in ("south", "bottom"):
+        sides_order = ["south", "east", "west", "north"]
+    elif norm_side in ("west", "left"):
+        sides_order = ["west", "north", "south", "east"]
+    elif norm_side in ("east", "right"):
+        sides_order = ["east", "north", "south", "west"]
+    else:
+        if pad_xy is not None:
+            dxp, dyp = pad_xy[0] - ax, pad_xy[1] - ay
+            if abs(dxp) >= abs(dyp):
+                sides_order = ["east" if dxp >= 0 else "west", "north", "south", "west" if dxp >= 0 else "east"]
+            else:
+                sides_order = ["south" if dyp >= 0 else "north", "east", "west", "north" if dyp >= 0 else "south"]
+        else:
+            sides_order = ["east", "south", "north", "west"]
+
+    chosen: tuple[float, float, str] | None = None
+    for extra in (0.0, 0.8, 1.8, 3.0):
+        for s in sides_order:
+            cx, cy = _side_candidate(s, extra)
+            if _cand_clear(cx, cy, t_hw, t_hh):
+                chosen = (round(cx, 3), round(cy, 3), s)
+                break
+        if chosen is not None:
+            break
+
+    if chosen is None:
+        cx, cy = _side_candidate(sides_order[0], 0.0)
+        chosen = (round(cx, 3), round(cy, 3), sides_order[0])
+
+    cur_rot = float(target_fp["position"].get("rotation", 0.0)) % 360.0
+    final_rot = cur_rot
+    if align_rotation:
+        if chosen[2] in ("north", "south") and t_hh > t_hw:
+            final_rot = (cur_rot + 90.0) % 360.0
+        elif chosen[2] in ("east", "west") and t_hw > t_hh:
+            final_rot = (cur_rot + 90.0) % 360.0
+
+    placement = {ref: {"x": chosen[0], "y": chosen[1], "rotation": round(final_rot, 1), "anchor": "center"}}
+    edit_res = pcb_editor.edit_pcb_layout(
+        pcb_path=pcb_path,
+        footprint_placements=placement,
+        output_path=output_path,
+        dry_run=dry_run,
+    )
+    return {
+        "status": edit_res.get("status", "ok"),
+        "dry_run": dry_run,
+        "ref": ref,
+        "anchor_ref": anchor_ref,
+        "anchor_pad": anchor_pad or None,
+        "placed_side": chosen[2],
+        "placement": placement[ref],
+        "saved_path": edit_res.get("saved_path"),
+    }
+
+
+def place_cluster(
+    pcb_path: str,
+    refs: list[str],
+    origin_x: float,
+    origin_y: float,
+    spacing_mm: float = 1.0,
+    max_width_mm: float = 35.0,
+    layer: str | None = None,
+    dry_run: bool = False,
+    output_path: str | None = None,
+) -> dict[str, Any]:
+    """Pack a functional group of components (`power`, `mcu`, `analog`, `rf`) into a compact non-overlapping cluster."""
+    layout = pcb_inspector.inspect_pcb_layout(pcb_path, compact=False)
+    fp_by_ref = {str(fp["reference"]): fp for fp in layout.get("footprints", []) if fp.get("reference")}
+    board_bbox = layout.get("board_bbox")
+
+    placements: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    cur_x = float(origin_x)
+    cur_y = float(origin_y)
+    row_h = 0.0
+    max_x_limit = float(origin_x) + max(5.0, float(max_width_mm))
+    if board_bbox:
+        max_x_limit = min(max_x_limit, float(board_bbox["max_x"]) - 1.0)
+
+    for ref in refs:
+        if ref not in fp_by_ref:
+            missing.append(ref)
+            continue
+        box = fp_by_ref[ref]["bbox"]
+        w = max(1.0, float(box["max_x"]) - float(box["min_x"]))
+        h = max(1.0, float(box["max_y"]) - float(box["min_y"]))
+        if cur_x > float(origin_x) and cur_x + w > max_x_limit:
+            cur_x = float(origin_x)
+            cur_y += row_h + float(spacing_mm)
+            row_h = 0.0
+        cx = round(cur_x + w * 0.5, 3)
+        cy = round(cur_y + h * 0.5, 3)
+        entry: dict[str, Any] = {"x": cx, "y": cy, "anchor": "center"}
+        if layer:
+            entry["layer"] = layer
+        placements[ref] = entry
+        cur_x += w + float(spacing_mm)
+        row_h = max(row_h, h)
+
+    if not placements:
+        return {"status": "error", "error": f"No matching references found for cluster: {missing}"}
+
+    edit_res = pcb_editor.edit_pcb_layout(
+        pcb_path=pcb_path,
+        footprint_placements=placements,
+        output_path=output_path,
+        dry_run=dry_run,
+    )
+    return {
+        "status": edit_res.get("status", "ok"),
+        "dry_run": dry_run,
+        "placed_count": len(placements),
+        "placed_refs": sorted(placements),
+        "missing_refs": missing,
+        "placements": placements,
+        "saved_path": edit_res.get("saved_path"),
+    }

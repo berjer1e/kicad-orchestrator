@@ -24,8 +24,7 @@ R2 vout 0 10k
 .op
 .end
 """
-        res = server.run_validations(
-            validation_type="spice",
+        res = server.spice_sim(
             netlist_text=deck,
             analysis="op",
             expected_voltages={"vout": {"min": 2.45, "max": 2.55}},
@@ -34,8 +33,7 @@ R2 vout 0 10k
         self.assertTrue(res["passed"])
         self.assertAlmostEqual(res["node_voltages_v"]["vout"], 2.5, places=3)
 
-        fail_res = server.run_validations(
-            validation_type="spice",
+        fail_res = server.spice_sim(
             netlist_text=deck,
             analysis="op",
             expected_voltages={"vout": {"min": 3.2, "max": 3.4}},
@@ -52,8 +50,7 @@ C1 vout 0 100n
 .ac dec 40 20 20000
 .end
 """
-        res = server.schematic(
-            action="simulate",
+        res = server.spice_sim(
             netlist_text=deck,
             analysis="ac",
             probe_node="vout",

@@ -141,6 +141,7 @@ def _instance(
     """Emit a placed `(symbol ...)` instance block on the schematic sheet."""
     reference = str(component["reference"])
     value = str(component.get("value", lib_id.split(":")[-1]))
+    unit = int(component.get("unit", 1))
     x, y = xy
     pins = component["pins"]
     n_side = max(1, (len(pins) + 1) // 2)
@@ -150,7 +151,7 @@ def _instance(
         "\t(symbol",
         f'\t\t(lib_id "{_esc(lib_id)}")',
         f"\t\t(at {_fmt(x)} {_fmt(y)} 0)",
-        "\t\t(unit 1)",
+        f"\t\t(unit {unit})",
         "\t\t(body_style 1)",
         "\t\t(exclude_from_sim no)",
         "\t\t(in_bom yes)",
@@ -165,6 +166,10 @@ def _instance(
         _property("Datasheet", str(component.get("datasheet", "")), float(x), float(y), True),
         _property("Description", str(component.get("description", "")), float(x), float(y), True),
     ]
+    for extra_key, comp_key in (("LCSC", "lcsc"), ("MPN", "mpn"), ("Tolerance", "tolerance"), ("Voltage", "voltage")):
+        extra_val = component.get(comp_key) or component.get(extra_key)
+        if extra_val:
+            lines.append(_property(extra_key, str(extra_val), float(x), float(y), True))
     for pin in pins:
         number = str(pin["number"])
         lines.extend([f'\t\t(pin "{_esc(number)}"', f'\t\t\t(uuid "{pin_uuids[number]}")', "\t\t)"])
@@ -174,7 +179,7 @@ def _instance(
             f'\t\t\t(project "{_esc(project_name)}"',
             f'\t\t\t\t(path "/{project_uuid}"',
             f'\t\t\t\t\t(reference "{_esc(reference)}")',
-            "\t\t\t\t\t(unit 1)",
+            f"\t\t\t\t\t(unit {unit})",
             "\t\t\t\t)",
             "\t\t\t)",
             "\t\t)",
@@ -184,6 +189,21 @@ def _instance(
     return "\n".join(lines)
 
 
+def _iter_net_connections(net: dict[str, Any]) -> list[tuple[str, str]]:
+    """Normalize both `connections: [{reference, pad}]` and shorthand `pins: ['R1.1']` net specs."""
+    conns: list[tuple[str, str]] = []
+    for connection in net.get("connections") or []:
+        if isinstance(connection, dict):
+            conns.append((str(connection["reference"]), str(connection["pad"])))
+    for token in net.get("pins") or []:
+        if isinstance(token, str) and "." in token:
+            ref, pad = token.split(".", 1)
+            conns.append((ref.strip(), pad.strip()))
+    return conns
+
+
+def _normalize_nets_count(nets: list[dict[str, Any]]) -> int:
+    return sum(len(_iter_net_connections(net)) for net in nets)
 def _label(name: str, x: float, y: float, angle: int = 0) -> str:
     """Format a schematic net `(label ...)` block oriented outward from the wire stub."""
     return (
@@ -485,8 +505,7 @@ def create_schematic(
 
     for net in nets:
         name = str(net["name"])
-        for connection in net.get("connections", []):
-            key = (str(connection["reference"]), str(connection["pad"]))
+        for key in _iter_net_connections(net):
             if key not in endpoints:
                 raise ValueError(f"Net {name!r} references unknown pin {key[0]}:{key[1]}.")
             px, py, sx_end, sy_end, lbl_ang = endpoints[key]
@@ -522,8 +541,7 @@ def create_schematic(
         new_wires: list[str] = []
         for net in nets:
             name = str(net["name"])
-            for connection in net.get("connections", []):
-                key = (str(connection["reference"]), str(connection["pad"]))
+            for key in _iter_net_connections(net):
                 if key not in endpoints:
                     continue
                 px, py, sx_end, sy_end, lbl_ang = endpoints[key]
@@ -551,7 +569,7 @@ def create_schematic(
                     + updated[lib_sym_empty.end() :]
                 )
             else:
-                lib_close = re.search(r"\n\t\)\s*\n\t\((?:text|symbol|wire|label|sheet_instances)\b", updated)
+                lib_close = re.search(r"\n\t\)\s*\n\t\((?:text|symbol|wire|label|no_connect|sheet|sheet_instances)\b", updated)
                 if lib_close:
                     updated = updated[: lib_close.start()] + "\n" + "\n".join(new_defs) + updated[lib_close.start() :]
         insert_pos = updated.rfind("\t(sheet_instances")
@@ -569,7 +587,7 @@ def create_schematic(
             "removed_references": removed_refs,
             "component_count": len(components),
             "net_count": len(nets),
-            "connection_count": sum(len(net.get("connections", [])) for net in nets),
+            "connection_count": _normalize_nets_count(nets),
         }
 
     destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -579,7 +597,7 @@ def create_schematic(
         "project_name": project_name,
         "component_count": len(components),
         "net_count": len(nets),
-        "connection_count": sum(len(net.get("connections", [])) for net in nets),
+        "connection_count": _normalize_nets_count(nets),
     }
 
 
@@ -593,3 +611,400 @@ def create_schematic_from_netlist(
     """Create a schematic using the same JSON netlist consumed by PCB tooling."""
     payload = json.loads(Path(netlist_path).expanduser().resolve().read_text(encoding="utf-8"))
     return create_schematic(output_path, project_name, components, payload["nets"], title)
+
+
+def _insert_lib_symbols_and_body(sch_text: str, new_defs: list[str], body_blocks: list[str]) -> str:
+    """Safely splice new `(lib_symbols ...)` definitions and sheet body blocks into a `.kicad_sch`."""
+    updated = sch_text
+    if new_defs:
+        lib_sym_empty = re.search(r"\t\(lib_symbols\s*\)", updated)
+        if lib_sym_empty:
+            updated = (
+                updated[: lib_sym_empty.start()]
+                + "\t(lib_symbols\n"
+                + "\n".join(new_defs)
+                + "\n\t)"
+                + updated[lib_sym_empty.end() :]
+            )
+        else:
+            lib_close = re.search(r"\n\t\)\s*\n\t\((?:text|symbol|wire|label|global_label|hierarchical_label|no_connect|sheet|sheet_instances)\b", updated)
+            if lib_close:
+                updated = updated[: lib_close.start()] + "\n" + "\n".join(new_defs) + updated[lib_close.start() :]
+    if body_blocks:
+        insert_pos = updated.rfind("\t(sheet_instances")
+        if insert_pos == -1:
+            insert_pos = updated.rfind(")")
+        updated = updated[:insert_pos] + "\n".join(body_blocks) + "\n" + updated[insert_pos:]
+    return updated
+
+
+def read_schematic(sch_path: str, compact: bool = True) -> dict[str, Any]:
+    """Parse a KiCad 10 `.kicad_sch` into structured components, labels, power symbols, no-connects, and subsheets."""
+    try:
+        from core.sexpr import child_nodes, first_child, parse_sexpr
+    except ImportError:
+        from .core.sexpr import child_nodes, first_child, parse_sexpr
+
+    target = Path(sch_path).expanduser().resolve()
+    if not target.is_file():
+        return {"status": "error", "error": f"Schematic file not found: {target}"}
+
+    text = target.read_text(encoding="utf-8", errors="replace")
+    tree = parse_sexpr(text)
+
+    lib_pins: dict[str, dict[str, tuple[float, float, int]]] = {}
+    lib_section = first_child(tree, "lib_symbols")
+    if lib_section:
+        for sym_def in child_nodes(lib_section, "symbol"):
+            if len(sym_def) < 2:
+                continue
+            lid = str(sym_def[1])
+            pmap: dict[str, tuple[float, float, int]] = {}
+            for sub in child_nodes(sym_def, "symbol"):
+                for p in child_nodes(sub, "pin"):
+                    at_n = first_child(p, "at")
+                    num_n = first_child(p, "number")
+                    if at_n and num_n and len(at_n) >= 3 and len(num_n) >= 2:
+                        ang = int(round(float(at_n[3]))) % 360 if len(at_n) >= 4 else 0
+                        pmap[str(num_n[1])] = (float(at_n[1]), float(at_n[2]), ang)
+            lib_pins[lid] = pmap
+
+    components: list[dict[str, Any]] = []
+    power_symbols: list[dict[str, Any]] = []
+    for sym in child_nodes(tree, "symbol"):
+        lid_n = first_child(sym, "lib_id")
+        at_n = first_child(sym, "at")
+        unit_n = first_child(sym, "unit")
+        lib_id = str(lid_n[1]) if (lid_n and len(lid_n) >= 2) else ""
+        x = float(at_n[1]) if (at_n and len(at_n) >= 3) else 0.0
+        y = float(at_n[2]) if (at_n and len(at_n) >= 3) else 0.0
+        rot = float(at_n[3]) if (at_n and len(at_n) >= 4) else 0.0
+        unit = int(unit_n[1]) if (unit_n and len(unit_n) >= 2) else 1
+
+        props: dict[str, str] = {}
+        for prop in child_nodes(sym, "property"):
+            if len(prop) >= 3:
+                props[str(prop[1])] = str(prop[2])
+        ref = props.get("Reference", "")
+        entry: dict[str, Any] = {
+            "reference": ref,
+            "value": props.get("Value", ""),
+            "lib_id": lib_id,
+            "footprint": props.get("Footprint", ""),
+            "unit": unit,
+            "at": [round(x, 3), round(y, 3), round(rot, 1)],
+        }
+        for opt_k in ("LCSC", "MPN", "Datasheet", "Tolerance", "Voltage"):
+            if props.get(opt_k):
+                entry[opt_k.lower()] = props[opt_k]
+        if not compact and lib_id in lib_pins:
+            entry["pins"] = {
+                pnum: [round(x + lx, 3), round(y - ly, 3)]
+                for pnum, (lx, ly, _ang) in lib_pins[lib_id].items()
+            }
+        if ref.startswith("#") or lib_id.startswith("power:"):
+            power_symbols.append(entry)
+        else:
+            components.append(entry)
+
+    labels: list[dict[str, Any]] = []
+    for tag in ("label", "global_label", "hierarchical_label"):
+        for lbl in child_nodes(tree, tag):
+            if len(lbl) < 2:
+                continue
+            at_n = first_child(lbl, "at")
+            labels.append({
+                "kind": tag,
+                "name": str(lbl[1]),
+                "at": [float(at_n[1]), float(at_n[2])] if (at_n and len(at_n) >= 3) else [0.0, 0.0],
+            })
+
+    no_connects: list[list[float]] = []
+    for nc in child_nodes(tree, "no_connect"):
+        at_n = first_child(nc, "at")
+        if at_n and len(at_n) >= 3:
+            no_connects.append([float(at_n[1]), float(at_n[2])])
+
+    subsheets: list[dict[str, Any]] = []
+    for sh in child_nodes(tree, "sheet"):
+        s_props = {str(p[1]): str(p[2]) for p in child_nodes(sh, "property") if len(p) >= 3}
+        s_pins = [str(p[1]) for p in child_nodes(sh, "pin") if len(p) >= 2]
+        subsheets.append({
+            "name": s_props.get("Sheetname", ""),
+            "file": s_props.get("Sheetfile", ""),
+            "pins": s_pins,
+        })
+
+    unique_nets = sorted({lbl["name"] for lbl in labels})
+    return {
+        "status": "ok",
+        "sch_path": str(target),
+        "component_count": len(components),
+        "power_symbol_count": len(power_symbols),
+        "label_count": len(labels),
+        "net_names": unique_nets,
+        "no_connect_count": len(no_connects),
+        "subsheet_count": len(subsheets),
+        "components": components,
+        "power_symbols": power_symbols,
+        "subsheets": subsheets,
+        **({} if compact else {"labels": labels, "no_connects": no_connects}),
+    }
+
+
+def _fallback_power_symbol_def(net_name: str, is_pwr_flag: bool = False) -> str:
+    """Emit a valid KiCad 10 `(power)` symbol definition when the installed `power.kicad_sym` is unavailable."""
+    lib_id = f"power:{net_name}"
+    ptype = "power_out" if is_pwr_flag else "power_in"
+    ref_pref = "#FLG" if is_pwr_flag else "#PWR"
+    return "\n".join([
+        f'\t\t(symbol "{_esc(lib_id)}"',
+        "\t\t\t(power)",
+        "\t\t\t(pin_numbers (hide yes))",
+        "\t\t\t(pin_names (offset 0) (hide yes))",
+        "\t\t\t(exclude_from_sim no)",
+        "\t\t\t(in_bom yes)",
+        "\t\t\t(on_board yes)",
+        "\t\t\t(in_pos_files no)",
+        _property("Reference", ref_pref, 0, -2.54, True),
+        _property("Value", net_name, 0, 2.54, False),
+        _property("Footprint", "", 0, 0, True),
+        _property("Datasheet", "", 0, 0, True),
+        _property("Description", f"Power symbol for {net_name}", 0, 0, True),
+        f'\t\t\t(symbol "{_esc(net_name)}_0_1"',
+        "\t\t\t\t(polyline (pts (xy 0 0) (xy 0 1.27)) (stroke (width 0) (type default)) (fill (type none)))",
+        "\t\t\t)",
+        f'\t\t\t(symbol "{_esc(net_name)}_1_1"',
+        f'\t\t\t\t(pin {ptype} line (at 0 0 90) (length 0) (name "{_esc(net_name)}" (effects {_font()})) (number "1" (effects {_font()})))',
+        "\t\t\t)",
+        "\t\t\t(embedded_fonts no)",
+        "\t\t)",
+    ])
+
+
+def add_power_symbols(
+    sch_path: str,
+    project_name: str,
+    power_nets: list[str],
+    add_pwr_flag: bool = True,
+) -> dict[str, Any]:
+    """Add KiCad `power:<net>` symbols (and optional `power:PWR_FLAG` drivers) tied to net labels for clean ERC."""
+    target = Path(sch_path).expanduser().resolve()
+    if not target.is_file():
+        return {"status": "error", "error": f"Schematic file not found: {target}"}
+
+    existing = target.read_text(encoding="utf-8", errors="replace")
+    m_root_uid = re.search(r'^\s*\(uuid\s+"([^"]+)"\)', existing, re.MULTILINE)
+    proj_uid = m_root_uid.group(1) if m_root_uid else _uid()
+
+    existing_pwr_nums = [int(m) for m in re.findall(r'"#PWR(\d+)"', existing)]
+    existing_flg_nums = [int(m) for m in re.findall(r'"#FLG(\d+)"', existing)]
+    next_pwr = max(existing_pwr_nums, default=0) + 1
+    next_flg = max(existing_flg_nums, default=0) + 1
+
+    new_defs: list[str] = []
+    body_blocks: list[str] = []
+    added_refs: list[str] = []
+
+    base_x = 25.4
+    base_y = 25.4
+
+    def _ensure_power_def(sym_name: str, is_flag: bool) -> str:
+        lid = f"power:{sym_name}"
+        if f'(symbol "{lid}"' not in existing and not any(f'(symbol "{lid}"' in d for d in new_defs):
+            loaded = _load_kicad_lib_symbol(lid, project_dir=target.parent)
+            if loaded is not None:
+                new_defs.append(loaded[0])
+            else:
+                new_defs.append(_fallback_power_symbol_def(sym_name, is_pwr_flag=is_flag))
+        return lid
+
+    for idx, raw_net in enumerate(power_nets):
+        net_name = str(raw_net).strip()
+        if not net_name:
+            continue
+        x = _snap(base_x + idx * 15.24)
+        y = _snap(base_y)
+        lid = _ensure_power_def(net_name, is_flag=False)
+        ref = f"#PWR{next_pwr:02d}"
+        next_pwr += 1
+        body_blocks.append(
+            _instance(
+                proj_uid,
+                project_name,
+                {"reference": ref, "value": net_name, "pins": [{"number": "1", "name": net_name}]},
+                lid,
+                {"1": _uid()},
+                (x, y),
+            )
+        )
+        body_blocks.append(
+            f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(x)} {_fmt(y)}) (xy {_fmt(x)} {_fmt(_snap(y + 5.08))})\n'
+            f'\t\t)\n\t\t(stroke (width 0) (type default))\n\t\t(uuid "{_uid()}")\n\t)'
+        )
+        body_blocks.append(_label(net_name, x, _snap(y + 5.08), angle=0))
+        added_refs.append(ref)
+
+        if add_pwr_flag:
+            flg_lid = _ensure_power_def("PWR_FLAG", is_flag=True)
+            flg_ref = f"#FLG{next_flg:02d}"
+            next_flg += 1
+            body_blocks.append(
+                _instance(
+                    proj_uid,
+                    project_name,
+                    {"reference": flg_ref, "value": "PWR_FLAG", "pins": [{"number": "1", "name": "pwr"}]},
+                    flg_lid,
+                    {"1": _uid()},
+                    (x, _snap(y + 5.08)),
+                )
+            )
+            added_refs.append(flg_ref)
+
+    updated = _insert_lib_symbols_and_body(existing, new_defs, body_blocks)
+    target.write_text(updated, encoding="utf-8")
+    return {
+        "status": "ok",
+        "sch_path": str(target),
+        "power_nets": power_nets,
+        "added_references": added_refs,
+    }
+
+
+def add_no_connects(sch_path: str, pins: list[str | dict[str, Any]]) -> dict[str, Any]:
+    """Attach `(no_connect ...)` markers onto specified component pins (`'U1.5'` or `{'reference':'U1','pad':'5'}`)."""
+    info = read_schematic(sch_path, compact=False)
+    if info.get("status") != "ok":
+        return info
+
+    comp_pins = {c["reference"]: c.get("pins") or {} for c in info.get("components") or []}
+    blocks: list[str] = []
+    placed: list[str] = []
+    missing: list[str] = []
+
+    for item in pins:
+        if isinstance(item, str) and "." in item:
+            ref, pad = item.split(".", 1)
+            ref, pad = ref.strip(), pad.strip()
+        elif isinstance(item, dict):
+            ref = str(item.get("reference", "")).strip()
+            pad = str(item.get("pad", item.get("pin", ""))).strip()
+        else:
+            continue
+        xy = (comp_pins.get(ref) or {}).get(pad)
+        if not xy:
+            missing.append(f"{ref}.{pad}")
+            continue
+        blocks.append(f'\t(no_connect (at {_fmt(xy[0])} {_fmt(xy[1])}) (uuid "{_uid()}"))')
+        placed.append(f"{ref}.{pad}")
+
+    target = Path(sch_path).expanduser().resolve()
+    if blocks:
+        updated = _insert_lib_symbols_and_body(target.read_text(encoding="utf-8", errors="replace"), [], blocks)
+        target.write_text(updated, encoding="utf-8")
+
+    return {
+        "status": "ok" if not missing else ("partial" if placed else "error"),
+        "sch_path": str(target),
+        "placed_no_connects": placed,
+        "missing_pins": missing,
+    }
+
+
+def add_subsheet(
+    sch_path: str,
+    sheet_name: str,
+    sheet_file: str,
+    pins: list[dict[str, Any]] | None = None,
+    at: list[float] | None = None,
+    size: list[float] | None = None,
+) -> dict[str, Any]:
+    """Add a hierarchical `(sheet ...)` block to a parent `.kicad_sch` and create the child sheet with matching hierarchical labels."""
+    parent = Path(sch_path).expanduser().resolve()
+    if not parent.is_file():
+        return {"status": "error", "error": f"Parent schematic not found: {parent}"}
+
+    sx = _snap(float(at[0])) if (at and len(at) >= 2) else 25.4
+    sy = _snap(float(at[1])) if (at and len(at) >= 2) else 25.4
+    sw = _snap(float(size[0])) if (size and len(size) >= 2) else 35.56
+    sh = _snap(float(size[1])) if (size and len(size) >= 2) else max(15.24, _snap((len(pins or []) + 2) * 2.54))
+
+    sheet_uid = _uid()
+    pin_lines: list[str] = []
+    child_hlabels: list[str] = []
+    for idx, pin in enumerate(pins or []):
+        pname = str(pin.get("name", f"PIN_{idx + 1}"))
+        pdir = str(pin.get("direction", "bidirectional")).lower()
+        if pdir not in ("input", "output", "bidirectional", "tri_state", "passive"):
+            pdir = "bidirectional"
+        py = _snap(sy + 2.54 * (idx + 1))
+        pin_lines.append(
+            f'\t\t(pin "{_esc(pname)}" {pdir}\n'
+            f"\t\t\t(at {_fmt(sx + sw)} {_fmt(py)} 0)\n"
+            f"\t\t\t(effects {_font()} (justify right))\n"
+            f'\t\t\t(uuid "{_uid()}")\n'
+            f"\t\t)"
+        )
+        child_hlabels.append(
+            f'\t(hierarchical_label "{_esc(pname)}"\n'
+            f"\t\t(shape {pdir})\n"
+            f"\t\t(at 25.4 {_fmt(_snap(25.4 + idx * 5.08))} 180)\n"
+            f"\t\t(fields_autoplaced yes)\n"
+            f"\t\t(effects {_font()})\n"
+            f'\t\t(uuid "{_uid()}")\n'
+            f"\t)"
+        )
+
+    sheet_block = "\n".join([
+        "\t(sheet",
+        f"\t\t(at {_fmt(sx)} {_fmt(sy)})",
+        f"\t\t(size {_fmt(sw)} {_fmt(sh)})",
+        "\t\t(exclude_from_sim no)",
+        "\t\t(in_bom yes)",
+        "\t\t(on_board yes)",
+        "\t\t(dnp no)",
+        "\t\t(fields_autoplaced yes)",
+        "\t\t(stroke (width 0.1524) (type solid))",
+        "\t\t(fill (color 0 0 0 0.0000))",
+        f'\t\t(uuid "{sheet_uid}")',
+        _property("Sheetname", sheet_name, sx, _snap(sy - 2.54)),
+        _property("Sheetfile", sheet_file, sx, _snap(sy + sh + 2.54)),
+        *pin_lines,
+        "\t)",
+    ])
+
+    updated_parent = _insert_lib_symbols_and_body(
+        parent.read_text(encoding="utf-8", errors="replace"),
+        [],
+        [sheet_block],
+    )
+    parent.write_text(updated_parent, encoding="utf-8")
+
+    child_path = parent.parent / sheet_file
+    if not child_path.is_file():
+        child_lines = [
+            "(kicad_sch",
+            f"\t(version {VERSION})",
+            '\t(generator "eeschema")',
+            '\t(generator_version "10.0")',
+            f'\t(uuid "{_uid()}")',
+            '\t(paper "A4")',
+            "\t(lib_symbols)",
+            *child_hlabels,
+            "\t(sheet_instances",
+            '\t\t(path "/"',
+            '\t\t\t(page "2")',
+            "\t\t)",
+            "\t)",
+            "\t(embedded_fonts no)",
+            ")",
+        ]
+        child_path.write_text("\n".join(child_lines) + "\n", encoding="utf-8")
+
+    return {
+        "status": "ok",
+        "parent_sch": str(parent),
+        "child_sch": str(child_path),
+        "sheet_name": sheet_name,
+        "pin_count": len(pins or []),
+    }

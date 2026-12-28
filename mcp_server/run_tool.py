@@ -27,9 +27,14 @@ if server is not None:
         "project": server.project,
         "module": server.module,
         "schematic": server.schematic,
+        "circuit_block": server.circuit_block,
+        "spice_sim": server.spice_sim,
         "pcb_layout": server.pcb_layout,
+        "pcb_placement": server.pcb_placement,
+        "pcb_zones": server.pcb_zones,
         "pcb_nets": server.pcb_nets,
         "pcb_traces": server.pcb_traces,
+        "calc_engineering": server.calc_engineering,
         "pcb_audit": server.pcb_audit,
         "run_electrical_pipeline": server.run_electrical_pipeline,
         "run_validations": server.run_validations,
@@ -66,7 +71,7 @@ if server is not None:
         "edit_pcb_traces": lambda **kw: server.pcb_traces(action="edit", **kw),
         "fanout_power_vias": lambda **kw: server.pcb_traces(action="fanout", **kw),
         "autoroute_pcb_nets": lambda **kw: server.pcb_traces(action="autoroute", **kw),
-        "refill_pcb_zones": lambda **kw: server.pcb_traces(action="refill_zones", **kw),
+        "refill_pcb_zones": lambda **kw: server.pcb_zones(action="refill", **kw),
         "analyze_ratsnest": lambda **kw: server.pcb_audit(check="ratsnest", **kw),
         "find_unrouted_pads": lambda **kw: server.pcb_audit(check="unrouted", **kw),
         "analyze_pcb_traces": lambda **kw: server.pcb_audit(check="traces", **kw),
@@ -98,15 +103,19 @@ def run_tool(tool_name: str, args: dict[str, Any] | None = None) -> Any:
     return func(**kwargs)
 
 
-STATE_SUMMARY_SCHEMA_VERSION = "1.1.0"
+STATE_SUMMARY_SCHEMA_VERSION = "2.0.0"
 
 TOOL_CALL_CHEATSHEET: dict[str, str] = {
-    "pcb_layout_update": "pcb_layout(action='update', pcb_path=..., footprint_placements={'REF': {'x': 10.0, 'y': 20.0, 'rotation': 0.0, 'anchor': 'center'}}, clean_silkscreen=True, dry_run=False)",
-    "pcb_nets_netclasses": "pcb_nets(action='set_netclasses', pcb_path=..., preset='standard_2layer'|'jlcpcb_4layer'|'dense_smd'|'high_current', classes=[...], patterns=[...], custom_rules=[...])",
-    "pcb_traces_fanout": "pcb_traces(action='fanout', pcb_path=..., nets=['GND', '+3.3VA', '+5VA'], stub_length_mm=1.0)",
-    "pcb_traces_autoroute": "pcb_traces(action='autoroute', pcb_path=..., router='auto'|'freerouting'|'astar', clearance_mm=0.2, min_width_mm=0.2)",
-    "pcb_traces_widen": "pcb_traces(action='widen', pcb_path=..., net_widths={'+5V': 0.6, 'GND': 0.6}, min_width_mm=0.2, auto_neckdown=True)",
+    "schematic_read": "schematic(action='read', sch_path=..., compact=True)",
+    "circuit_block": "circuit_block(action='insert', block_name='buck_dcdc'|'usb_c_power_esd'|'mcu_min_system', sch_path=..., project_name=...)",
+    "pcb_nets_sync": "pcb_nets(action='sync_from_schematic', pcb_path=..., sch_path=..., place_missing_footprints=True)",
+    "pcb_placement_rel": "pcb_placement(action='place_relative', pcb_path=..., ref='C1', anchor_ref='U1', anchor_pad='1', distance_mm=1.5)",
+    "pcb_zones_keepout": "pcb_zones(action='add_keepout', pcb_path=..., keepout_zones=[{'name':'RF_ANT','min_x':0,'min_y':0,'max_x':15,'max_y':10,'layers':['*.Cu']}])",
+    "pcb_traces_stitch": "pcb_traces(action='via_stitch', pcb_path=..., nets=['GND'], stitch_mode='grid'|'perimeter'|'thermal_pad', spacing_mm=3.0)",
+    "pcb_traces_autoroute": "pcb_traces(action='autoroute', pcb_path=..., router='auto', auto_fanout=True, clearance_mm=0.2)",
+    "calc_engineering": "calc_engineering(calc_type='impedance'|'trace_current'|'thermal_vias'|'creepage'|'decoupling', params={...})",
     "run_validations_drc": "run_validations(target_path=..., validation_type='drc', schematic_parity=True, refill_zones=True, compact=True)",
+    "export_crop": "export_project(target_path=..., output_path=..., export_type='crop_region', ref='U1', size_mm=20.0)",
 }
 
 

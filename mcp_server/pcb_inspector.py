@@ -2824,6 +2824,8 @@ def analyze_pcb_traces(
                 "power_loss_mw": power_loss_mw,
                 "has_copper_zone": has_copper_zone,
                 "voltage_drop_exceeded": voltage_drop_exceeded,
+                "voltage_drop_passed": not voltage_drop_exceeded,
+                "width_passed": undersized_count == 0,
                 "segment_classification": {
                     "total_segments": len(net_segs),
                     "trunk_ok_count": trunk_ok_count,
@@ -2865,20 +2867,22 @@ def analyze_pcb_traces(
         )
 
     decoupling_caps: list[dict[str, Any]] = []
+    _power_rail_tokens = ("+5V", "5V", "+3V3", "3V3", "3.3V", "+3.3V", "1V8", "1.8V", "VCC", "VDD", "VDDA", "AVDD", "VBUS", "VBAT")
     u_power_pads = [
         p
         for p in all_pads
         if p["reference"].startswith("U")
         and not p["reference"].startswith(("U_BOOST", "U_CHG"))
-        and any(tok in p["net"].upper() for tok in ("+5V", "5V", "VCC", "VDD", "GND"))
+        and any(tok in p["net"].upper() for tok in (*_power_rail_tokens, "GND", "VSS"))
     ]
 
     for fp in footprints:
         if fp["reference"].startswith("C"):
             val_clean = fp["value"].lower()
-            if any(tok in val_clean for tok in ("100n", "0.1u", "104")) or (
-                "+5V" in fp["nets"] and "GND" in fp["nets"]
-            ):
+            fp_nets_upper = {n.upper() for n in fp["nets"]}
+            has_gnd = any(_is_gnd_net(n) for n in fp_nets_upper)
+            has_rail = any(any(tok in n for tok in _power_rail_tokens) for n in fp_nets_upper)
+            if any(tok in val_clean for tok in ("100n", "0.1u", "104")) or (has_gnd and has_rail):
                 min_dist = 999.0
                 nearest_u = None
                 c_pads = [p for p in all_pads if p["reference"] == fp["reference"]]
@@ -2890,7 +2894,7 @@ def analyze_pcb_traces(
                                 min_dist = d
                                 nearest_u = f"{up['reference']}.{up['pad_number']} ({up['net']})"
 
-                passed = min_dist <= 8.0
+                passed = (min_dist <= 8.0) if nearest_u is not None else True
                 if not passed:
                     critical_violations += 1
                 decoupling_caps.append(
@@ -2898,7 +2902,7 @@ def analyze_pcb_traces(
                         "capacitor": fp["reference"],
                         "value": fp["value"],
                         "nearest_ic_pad": nearest_u,
-                        "distance_to_nearest_ic_mm": round(min_dist, 2),
+                        "distance_to_nearest_ic_mm": round(min_dist, 2) if nearest_u is not None else None,
                         "max_allowed_distance_mm": 8.0,
                         "passed": passed,
                         "warning": (
@@ -2936,7 +2940,7 @@ def analyze_pcb_traces(
         "max_temp_rise_c": max_temp_rise_c,
         "max_voltage_drop_v": max_voltage_drop_v,
         "neckdown_max_length_mm": neckdown_max_length_mm,
-        "passed": total_undersized_count == 0 and total_voltage_drop_violations == 0,
+        "passed": total_undersized_count == 0 and total_voltage_drop_violations == 0 and critical_violations == 0,
         "summary": {
             "power_nets_checked": len(power_net_analysis),
             "undersized_segment_count": total_undersized_count,

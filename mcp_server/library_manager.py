@@ -448,9 +448,22 @@ def install_library_asset(
             full_id = f"{lib_name}:{dest.stem}"
         else:
             dest = proj / f"{lib_name}.kicad_sym"
-            shutil.copy2(src_path, dest)
+            incoming_text = src_path.read_text(encoding="utf-8", errors="replace")
+            if dest.is_file():
+                try:
+                    from core.sexpr import merge_kicad_symbol_lib
+                except ImportError:
+                    from .core.sexpr import merge_kicad_symbol_lib
+                merged_text, merged_syms = merge_kicad_symbol_lib(
+                    dest.read_text(encoding="utf-8", errors="replace"),
+                    incoming_text,
+                )
+                dest.write_text(merged_text, encoding="utf-8")
+                syms = merged_syms or ((ver.get("details") or {}).get("symbols") or [dest.stem])
+            else:
+                shutil.copy2(src_path, dest)
+                syms = (ver.get("details") or {}).get("symbols") or [dest.stem]
             reg = register_project_library(str(proj), lib_name, "symbol", f"{lib_name}.kicad_sym")
-            syms = (ver.get("details") or {}).get("symbols") or [dest.stem]
             full_id = f"{lib_name}:{syms[0]}"
 
     return {

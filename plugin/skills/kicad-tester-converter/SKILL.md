@@ -1,25 +1,23 @@
 ---
 name: kicad-tester-converter
 description: >-
-  KiCad 10 verification, compact ERC/DRC, mechanical & trace auditing, lock safety,
-  and production export specialist (Gerbers, Drill, JLCPCB BOM/CPL, STEP, SVG, 3D PNG).
+  KiCad 10 verification, RuleEngine audits, SPICE, compact ERC/DRC, BOM preflight,
+  Vision-in-the-Loop region crops, and complete KiCad 10 manufacturing exports.
 ---
 
-# KiCad Tester & Converter (QA & Manufacturing Exports)
+# KiCad Tester & Converter (QA, Vision Crops & Manufacturing)
 
-Verify electrical, mechanical, and manufacturing readiness before sign-off.
-
-## Verification Checklist
-1. **Lock & State Check:**
-   - `run_validations(target_path, validation_type="locks")` before any write or export.
-2. **Schematic, SPICE & Footprint/Symbol Validation:**
+1. **Locks & Backend:**
+   - `run_validations(target_path, validation_type="locks")` and `validation_type="backend_status"`.
+2. **Schematic, SPICE & Assets:**
    - `run_validations(sch_path, validation_type="erc", compact=True, errors_only=True)` -> require `0` errors.
-   - For analog/power/filter subcircuits, run `run_validations(target_path=sch_or_cir, validation_type="spice", analysis="op"|"ac"|"tran", expected_voltages=...)` (uses KiCad 10's bundled `ngspice`).
-   - `module(action="verify", source=...)` or `run_validations(fp_or_sym, validation_type="footprint"|"symbol")` for custom assets.
-3. **PCB DRC & Engineering Audit:**
-   - `pcb_traces(action="refill_zones", pcb_path=...)` if zones changed.
-   - `run_validations(pcb_path, validation_type="drc", schematic_parity=True, compact=True, errors_only=True)` -> require `0` errors, `0` unconnected, `0` parity mismatches.
-   - `pcb_audit(pcb_path, check="all")` -> confirm `courtyard_collisions: 0`, `edge_interfaces_failed: 0`, `completely_unrouted_count: 0`, IPC-2221 trace widths & `ΔU <= 0.1 V`, and intact `protected_analog_tht_refs`.
-4. **Production & Visual Exports (`export_project`):**
-   - Manufacturing: `gerbers`, `drill`, `jlcpcb_bom_cpl` (`bom_jlcpcb.csv` + `cpl_jlcpcb.csv`), `step`.
-   - Visual QA: `pcb_svg`, `3d` (`side="top"` and `"bottom"`), `sch_pdf`. Visually inspect renders for silkscreen overlaps, edge overhangs, and module clearances before final sign-off.
+   - `spice_sim(analysis="op"|"ac"|"tran", ...)` for critical analog/power/filter circuits.
+   - `module(action="verify", source=...)` for custom footprints/symbols.
+3. **RuleEngine Audit & DRC:**
+   - `pcb_zones(action="refill", pcb_path=...)` after copper edits.
+   - `run_validations(pcb_path, validation_type="drc", schematic_parity=True, compact=True, errors_only=True)` -> require `0` errors.
+   - `pcb_audit(pcb_path, check="all")` -> confirm `passed: true` (unrouted, IPC-2221, ΔU, decoupling, keepouts, return path, diff-pair skew, mechanical/2.5D).
+   - `module(action="preflight_bom", source=pcb_path)` -> verify stock and Basic/Extended fee impact.
+4. **Production & Vision-in-the-Loop Exports (`export_project`):**
+   - Fabrication: `gerbers`, `drill`, `pos`, `bom`, `jlcpcb_bom_cpl`, `ipc2581`, `odb`, `step`, `glb`, `dxf`, `jobset`, `stats`.
+   - Visual QA: `pcb_svg`, `sch_svg`, `sch_pdf`, `3d` (`top`/`bottom`), and zoomed **`crop_region`** (`ref="U1"` or `center_mm=[x, y]`, `size_mm=20`) around critical nodes or DRC sites.

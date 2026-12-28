@@ -24,10 +24,10 @@ def _dsn_quote(val: str) -> str:
     return s
 
 
-def _extract_copper_layers(tree: list[Any]) -> list[str]:
-    """Return ordered copper layer names (`F.Cu`, optional `In*.Cu`, `B.Cu`) from a parsed `.kicad_pcb`."""
+def _extract_copper_layers_with_types(tree: list[Any]) -> list[tuple[str, str]]:
+    """Return ordered `(layer_name, layer_type)` pairs from a parsed `.kicad_pcb`."""
     layers_node = pcb_inspector._first_child(tree, "layers")
-    copper: list[tuple[int, str]] = []
+    copper: list[tuple[int, str, str]] = []
     if layers_node:
         for item in layers_node[1:]:
             if isinstance(item, list) and len(item) >= 3:
@@ -36,13 +36,18 @@ def _extract_copper_layers(tree: list[Any]) -> list[str]:
                 except (ValueError, TypeError):
                     continue
                 lname = str(item[1])
-                ltype = str(item[2])
+                ltype = str(item[2]).lower()
                 if lname.endswith(".Cu") or ltype in ("signal", "power", "mixed", "jumper"):
-                    copper.append((idx, lname))
+                    copper.append((idx, lname, ltype))
     if not copper:
-        return ["F.Cu", "B.Cu"]
-    copper.sort(key=lambda pair: pair[0])
-    return [name for _, name in copper]
+        return [("F.Cu", "signal"), ("B.Cu", "signal")]
+    copper.sort(key=lambda tup: tup[0])
+    return [(name, ltype) for _, name, ltype in copper]
+
+
+def _extract_copper_layers(tree: list[Any]) -> list[str]:
+    """Return ordered copper layer names (`F.Cu`, optional `In*.Cu`, `B.Cu`) from a parsed `.kicad_pcb`."""
+    return [name for name, _ in _extract_copper_layers_with_types(tree)]
 
 
 def _compute_net_pad_entry_caps(
@@ -98,6 +103,7 @@ def export_specctra_dsn(
     via_drill_mm: float = 0.3,
     net_widths: dict[str, float] | None = None,
     min_width_mm: float = 0.20,
+    route_power_planes: bool = False,
 ) -> dict[str, Any]:
     """Export a `.kicad_pcb` board directly to a Specctra `.dsn` file in pure Python without `pcbnew`."""
     resolved_pcb, tree = pcb_inspector._parse_pcb_file(str(pcb_path))
@@ -117,7 +123,8 @@ def export_specctra_dsn(
         else:
             bbox = {"min_x": 0.0, "min_y": 0.0, "max_x": 100.0, "max_y": 80.0}
 
-    copper_layers = _extract_copper_layers(tree)
+    copper_layers_typed = _extract_copper_layers_with_types(tree)
+    copper_layers = [name for name, _ in copper_layers_typed]
     scale = 1000.0
 
     def to_um(val_mm: float) -> str:
@@ -263,8 +270,8 @@ def export_specctra_dsn(
         )
 
     layer_lines = "\n".join(
-        f"    (layer {_dsn_quote(cl)} (type signal) (property (index {i})))"
-        for i, cl in enumerate(copper_layers)
+        f"    (layer {_dsn_quote(cl)} (type {'power' if (ltype == 'power' and not route_power_planes and cl not in ('F.Cu', 'B.Cu')) else 'signal'}) (property (index {i})))"
+        for i, (cl, ltype) in enumerate(copper_layers_typed)
     )
     default_cls_str = (
         f"    (class kicad_default {' '.join(default_nets)}\n"
