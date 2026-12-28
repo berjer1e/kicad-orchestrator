@@ -332,21 +332,25 @@ class RuleEngine:
         findings: list[AuditFinding] = []
         next_actions: list[NextAction] = []
 
-        if unrouted.get("completely_unrouted_count", 0) > 0:
+        unrouted_counts = unrouted.get("counts") or {}
+        unrouted_cnt = int(unrouted_counts.get("completely_unrouted_count", unrouted.get("completely_unrouted_count", 0)))
+        zone_only_cnt = int(unrouted_counts.get("zone_only_count", unrouted.get("zone_only_count", 0)))
+
+        if unrouted_cnt > 0:
             act = NextAction(
                 tool="pcb_traces",
                 action="autoroute",
                 args={"router": "auto", "auto_fanout": True},
-                reason=f"{unrouted['completely_unrouted_count']} completely unrouted pad(s).",
+                reason=f"{unrouted_cnt} completely unrouted pad(s).",
             )
             next_actions.append(act)
             findings.append(AuditFinding(rule_id="unrouted_pads", severity=AuditSeverity.ERROR, message=act.reason, suggested_action=act))
 
-        if unrouted.get("zone_only_count", 0) > 0:
+        if zone_only_cnt > 0:
             act = NextAction(
                 tool="pcb_zones",
                 action="refill",
-                reason=f"{unrouted['zone_only_count']} zone-only pad(s) need copper pour refill.",
+                reason=f"{zone_only_cnt} zone-only pad(s) need copper pour refill.",
             )
             next_actions.append(act)
             findings.append(AuditFinding(rule_id="zone_only_pads", severity=AuditSeverity.WARNING, message=act.reason, suggested_action=act))
@@ -479,8 +483,8 @@ class RuleEngine:
 
         trace_sum = traces.get("summary") or {}
         metrics = CompactPCBMetrics(
-            unrouted_pads=int(unrouted.get("completely_unrouted_count", 0)),
-            zone_only_pads=int(unrouted.get("zone_only_count", 0)),
+            unrouted_pads=unrouted_cnt,
+            zone_only_pads=zone_only_cnt,
             courtyard_collisions=len(mech.get("courtyard_collisions") or []),
             edge_interfaces_failed=len(edge_failed),
             undersized_segments=int(trace_sum.get("undersized_segment_count", 0)),
