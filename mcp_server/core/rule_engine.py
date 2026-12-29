@@ -23,6 +23,8 @@ _DIFF_SUFFIX_PAIRS = (
     ("+", "-"),
     ("_DP", "_DM"),
     ("DP", "DM"),
+    ("_HOT", "_COLD"),
+    ("_H", "_C"),
     ("H", "L"),
 )
 
@@ -162,14 +164,15 @@ def audit_return_paths(
         for item in layers_node[1:]
         if isinstance(item, list) and len(item) >= 3 and str(item[1]).endswith(".Cu")
     ]
-    gnd_zone_layers = {
-        str(z.get("layer", ""))
-        for z in zones
-        if "GND" in str(z.get("net", "")).upper() or "VSS" in str(z.get("net", "")).upper()
-    }
+    ref_plane_tokens = ("GND", "VSS", "+3V3", "+3.3V", "+5V", "VCC", "VDD", "P_GND", "P_5V")
+    ref_zone_layers: set[str] = set()
+    for z in zones:
+        if any(tok in str(z.get("net", "")).upper() for tok in ref_plane_tokens):
+            z_layers = z.get("layers") or [l.strip() for l in str(z.get("layer", "")).split(",") if l.strip()]
+            ref_zone_layers.update(str(l) for l in z_layers)
     adjacent_ref = {
-        "F.Cu": "In1.Cu" if "In1.Cu" in copper_layers else "B.Cu",
-        "B.Cu": "In2.Cu" if "In2.Cu" in copper_layers else "F.Cu",
+        "F.Cu": (copper_layers[1] if len(copper_layers) >= 4 else "B.Cu"),
+        "B.Cu": (copper_layers[-2] if len(copper_layers) >= 4 else "F.Cu"),
     }
 
     issues: list[dict[str, Any]] = []
@@ -182,9 +185,9 @@ def audit_return_paths(
         checked_nets.add(net)
         lyr = str(seg.get("layer", ""))
         ref_lyr = adjacent_ref.get(lyr)
-        if ref_lyr and ref_lyr not in gnd_zone_layers and len(copper_layers) >= 4:
+        if ref_lyr and ref_lyr not in ref_zone_layers and len(copper_layers) >= 4:
             issues.append({
-                "kind": "missing_adjacent_gnd_plane",
+                "kind": "missing_adjacent_ref_plane",
                 "net": net,
                 "layer": lyr,
                 "expected_ref_layer": ref_lyr,
@@ -290,6 +293,7 @@ class RuleEngine:
         standoff_height_mm: float = 10.0,
         mezzanine_modules: list[dict[str, Any]] | None = None,
         max_diff_skew_mm: float = 0.5,
+        compact: bool = True,
     ) -> dict[str, Any]:
         """Run all engineering rules once and return unified findings, next_actions, metrics, and sub-reports."""
         try:
@@ -357,6 +361,7 @@ class RuleEngine:
 
         # Fixed key lookup using canonical analyze_pcb_traces fields
         widen_nets: set[str] = set()
+        widen_widths: dict[str, float] = {}
         for row in traces.get("power_net_analysis") or []:
             net = str(row.get("net") or "")
             if not net:
@@ -366,6 +371,10 @@ class RuleEngine:
             vdrop_bad = bool(row.get("voltage_drop_exceeded", False))
             if undersized > 0 or vdrop_bad:
                 widen_nets.add(net)
+                req_w = float(row.get("ipc_min_width_mm") or 0.5)
+                if vdrop_bad:
+                    req_w = max(req_w, round(req_w * 1.4, 3))
+                widen_widths[net] = round(max(0.3, req_w), 3)
                 findings.append(
                     AuditFinding(
                         rule_id="ipc2221_power",
@@ -383,7 +392,7 @@ class RuleEngine:
                 NextAction(
                     tool="pcb_traces",
                     action="widen",
-                    args={"nets": sorted(widen_nets)},
+                    args={"nets": sorted(widen_nets), "net_widths": widen_widths},
                     reason=f"Trace width or voltage-drop violation on net(s): {', '.join(sorted(widen_nets))}.",
                 )
             )
@@ -510,20 +519,47 @@ class RuleEngine:
             for a in next_actions
         ]
 
-        return {
+        out: dict[str, Any] = {
             "status": "ok",
+            "compact": compact,
             "passed": passed,
             "next_actions": next_action_dicts,
-            "findings": [f.model_dump(exclude_none=True) for f in findings],
+            "findings": [f.model_dump(exclude_none=True) for f in (findings[:25] if compact else findings)],
+            "total_findings": len(findings),
             "metrics": metrics.model_dump(),
-            "ratsnest": ratsnest,
-            "unrouted_pads": unrouted,
-            "traces": traces,
-            "mechanical_fit": mech,
-            "keepouts": keepouts,
-            "return_path": return_paths,
-            "diff_pairs": diff_pairs,
         }
+        if compact:
+            out["traces"] = {
+                "passed": traces.get("passed"),
+                "summary": traces.get("summary"),
+                "critical_nets": traces.get("critical_nets"),
+            }
+            out["keepouts"] = {
+                "passed": keepouts.get("passed"),
+                "keepout_count": keepouts.get("keepout_count"),
+                "violation_count": keepouts.get("violation_count"),
+            }
+            out["return_path"] = {
+                "passed": return_paths.get("passed"),
+                "violation_count": return_paths.get("violation_count"),
+                "violations": (return_paths.get("violations") or [])[:10],
+            }
+            out["diff_pairs"] = {
+                "passed": diff_pairs.get("passed"),
+                "pair_count": diff_pairs.get("pair_count"),
+                "failed_count": diff_pairs.get("failed_count"),
+            }
+        else:
+            out.update({
+                "ratsnest": ratsnest,
+                "unrouted_pads": unrouted,
+                "traces": traces,
+                "mechanical_fit": mech,
+                "keepouts": keepouts,
+                "return_path": return_paths,
+                "diff_pairs": diff_pairs,
+            })
+        return out
 
 
 def collect_compact_metrics(
@@ -534,12 +570,15 @@ def collect_compact_metrics(
 ) -> CompactPCBMetrics | None:
     """Collect a compact, unified scalar metric vector for snapshots and RL trajectory logging."""
     p = Path(pcb_path).expanduser()
-    if not p.is_file() or p.suffix != ".kicad_pcb":
+    if not p.is_file() or p.suffix.lower() != ".kicad_pcb":
         return None
     try:
-        report = RuleEngine.evaluate(str(p))
+        report = RuleEngine.evaluate(str(p), compact=True)
         metrics = CompactPCBMetrics(**report["metrics"])
-        if include_drc:
+    except Exception:
+        return None
+    if include_drc:
+        try:
             if cli is None:
                 try:
                     from cli_wrapper import KiCadCLI
@@ -547,10 +586,18 @@ def collect_compact_metrics(
                     from ..cli_wrapper import KiCadCLI
                 cli = KiCadCLI()
             drc = cli.run_drc(str(p), schematic_parity=False, compact=True)
-            metrics.drc_errors = int((drc.get("counts") or {}).get("error", 0))
-        return metrics
-    except Exception:
-        return None
+            sev_counts = drc.get("severity_counts") or {}
+            err_cnt = int(
+                drc.get(
+                    "error_count",
+                    sev_counts.get("error", (drc.get("counts") or {}).get("error", 0)),
+                )
+            )
+            unconn_cnt = int(drc.get("unconnected_count", 0))
+            metrics.drc_errors = err_cnt + unconn_cnt
+        except Exception:
+            pass
+    return metrics
 
 
 def compute_reward_delta(

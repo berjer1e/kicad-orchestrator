@@ -21,6 +21,59 @@ def is_trajectory_recording_enabled(explicit_flag: bool = False) -> bool:
     return os.environ.get("KICAD_MCP_TRAJECTORY_LOG", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def is_trajectory_drc_enabled() -> bool:
+    """Return True when RL trajectory snapshots should also run `kicad-cli pcb drc` (`KICAD_MCP_TRAJECTORY_INCLUDE_DRC=1`)."""
+    return os.environ.get("KICAD_MCP_TRAJECTORY_INCLUDE_DRC", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def default_trajectory_session_id() -> str:
+    """Return session identifier from `KICAD_MCP_TRAJECTORY_SESSION` or `'default'`."""
+    return os.environ.get("KICAD_MCP_TRAJECTORY_SESSION", "").strip() or "default"
+
+
+def resolve_pcb_and_project_dir(args: dict[str, Any], result: Any = None) -> tuple[str | None, Path | None]:
+    """Infer target `.kicad_pcb` path and project directory from tool arguments or tool result."""
+    pcb_candidates: list[str] = []
+    if isinstance(result, dict):
+        for k in ("saved_path", "pcb_path", "output_path"):
+            v = result.get(k)
+            if isinstance(v, str) and v.lower().endswith(".kicad_pcb"):
+                pcb_candidates.append(v)
+        arg_order = ("output_path", "pcb_path", "target_path")
+    else:
+        arg_order = ("pcb_path", "target_path", "output_path")
+    for k in arg_order:
+        v = args.get(k)
+        if isinstance(v, str) and v.lower().endswith(".kicad_pcb"):
+            pcb_candidates.append(v)
+
+    pcb_file: str | None = None
+    for cand in pcb_candidates:
+        p = Path(cand).expanduser()
+        if p.is_file():
+            pcb_file = str(p.resolve())
+            break
+
+    proj_dir: Path | None = None
+    if pcb_file:
+        proj_dir = Path(pcb_file).parent
+    else:
+        for src in (result if isinstance(result, dict) else {}, args):
+            for k in ("project_dir", "sch_path", "output_path", "pcb_path", "target_path"):
+                v = src.get(k)
+                if isinstance(v, str) and v.strip():
+                    p = Path(v).expanduser()
+                    if p.is_dir():
+                        proj_dir = p.resolve()
+                        break
+                    if p.parent.is_dir():
+                        proj_dir = p.parent.resolve()
+                        break
+            if proj_dir is not None:
+                break
+    return pcb_file, proj_dir
+
+
 def collect_compact_pcb_metrics(
     pcb_path: str,
     include_drc: bool = False,

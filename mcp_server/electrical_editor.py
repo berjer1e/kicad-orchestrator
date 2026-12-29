@@ -31,15 +31,20 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
             {"pattern": "*VBAT*", "netclass": "Power_High"},
             {"pattern": "*VBUS*", "netclass": "Power_High"},
             {"pattern": "*BATT*", "netclass": "Power_High"},
-            {"pattern": "+12V*", "netclass": "Power_High"},
-            {"pattern": "+24V*", "netclass": "Power_High"},
-            {"pattern": "PWR*", "netclass": "Power_High"},
-            {"pattern": "+5V*", "netclass": "Power"},
-            {"pattern": "+3V3*", "netclass": "Power"},
-            {"pattern": "VCC*", "netclass": "Power"},
-            {"pattern": "VDD*", "netclass": "Power"},
-            {"pattern": "GND*", "netclass": "Power"},
-            {"pattern": "VSS*", "netclass": "Power"},
+            {"pattern": "*+12V*", "netclass": "Power_High"},
+            {"pattern": "*-12V*", "netclass": "Power_High"},
+            {"pattern": "*+24V*", "netclass": "Power_High"},
+            {"pattern": "*+48V*", "netclass": "Power_High"},
+            {"pattern": "*USB_5V*", "netclass": "Power_High"},
+            {"pattern": "*PWR*", "netclass": "Power_High"},
+            {"pattern": "*+5V*", "netclass": "Power"},
+            {"pattern": "*P_5V*", "netclass": "Power"},
+            {"pattern": "*+3V3*", "netclass": "Power"},
+            {"pattern": "*+3.3V*", "netclass": "Power"},
+            {"pattern": "*VCC*", "netclass": "Power"},
+            {"pattern": "*VDD*", "netclass": "Power"},
+            {"pattern": "*GND*", "netclass": "Power"},
+            {"pattern": "*VSS*", "netclass": "Power"},
             {"pattern": "*USB_D*", "netclass": "DiffPair_90"},
             {"pattern": "*D+*", "netclass": "DiffPair_90"},
             {"pattern": "*D-*", "netclass": "DiffPair_90"},
@@ -64,6 +69,9 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
             {"name": "Signal", "track_width": 0.20, "clearance": 0.18, "via_diameter": 0.5, "via_drill": 0.25},
             {"name": "Bus", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.5, "via_drill": 0.25},
             {"name": "Clock", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.5, "via_drill": 0.25},
+            {"name": "DiffPair_90", "track_width": 0.18, "clearance": 0.18, "via_diameter": 0.5, "via_drill": 0.25, "diff_pair_width": 0.18, "diff_pair_gap": 0.16, "diff_pair_via_gap": 0.25},
+            {"name": "DiffPair_100", "track_width": 0.16, "clearance": 0.18, "via_diameter": 0.5, "via_drill": 0.25, "diff_pair_width": 0.16, "diff_pair_gap": 0.18, "diff_pair_via_gap": 0.25},
+            {"name": "RF_50", "track_width": 0.32, "clearance": 0.25, "via_diameter": 0.5, "via_drill": 0.25},
             {"name": "Power", "track_width": 0.60, "clearance": 0.20, "via_diameter": 0.7, "via_drill": 0.35},
             {"name": "Power_High", "track_width": 1.20, "clearance": 0.25, "via_diameter": 0.9, "via_drill": 0.45},
         ],
@@ -75,6 +83,9 @@ NETCLASS_PRESETS: dict[str, dict[str, Any]] = {
             {"name": "Signal", "track_width": 0.30, "clearance": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
             {"name": "Bus", "track_width": 0.35, "clearance": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
             {"name": "Clock", "track_width": 0.30, "clearance": 0.25, "via_diameter": 0.6, "via_drill": 0.3},
+            {"name": "DiffPair_90", "track_width": 0.22, "clearance": 0.22, "via_diameter": 0.6, "via_drill": 0.3, "diff_pair_width": 0.22, "diff_pair_gap": 0.18, "diff_pair_via_gap": 0.25},
+            {"name": "DiffPair_100", "track_width": 0.20, "clearance": 0.22, "via_diameter": 0.6, "via_drill": 0.3, "diff_pair_width": 0.20, "diff_pair_gap": 0.20, "diff_pair_via_gap": 0.25},
+            {"name": "RF_50", "track_width": 0.38, "clearance": 0.30, "via_diameter": 0.6, "via_drill": 0.3},
             {"name": "Power", "track_width": 1.20, "clearance": 0.30, "via_diameter": 0.9, "via_drill": 0.45},
             {"name": "Power_High", "track_width": 2.50, "clearance": 0.35, "via_diameter": 1.2, "via_drill": 0.6},
         ],
@@ -87,6 +98,9 @@ NETCLASS_PRESETS["jlcpcb_2layer"] = {
         {"name": "Signal", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Bus", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Clock", "track_width": 0.25, "clearance": 0.25, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "DiffPair_90", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30, "diff_pair_width": 0.20, "diff_pair_gap": 0.18, "diff_pair_via_gap": 0.25},
+        {"name": "DiffPair_100", "track_width": 0.18, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30, "diff_pair_width": 0.18, "diff_pair_gap": 0.20, "diff_pair_via_gap": 0.25},
+        {"name": "RF_50", "track_width": 0.35, "clearance": 0.30, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Power", "track_width": 0.50, "clearance": 0.20, "via_diameter": 0.80, "via_drill": 0.40},
         {"name": "Power_High", "track_width": 1.00, "clearance": 0.25, "via_diameter": 1.00, "via_drill": 0.50},
     ],
@@ -98,6 +112,9 @@ NETCLASS_PRESETS["jlcpcb_4layer"] = {
         {"name": "Signal", "track_width": 0.18, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
         {"name": "Bus", "track_width": 0.20, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
         {"name": "Clock", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "DiffPair_90", "track_width": 0.19, "clearance": 0.18, "via_diameter": 0.45, "via_drill": 0.20, "diff_pair_width": 0.19, "diff_pair_gap": 0.15, "diff_pair_via_gap": 0.25},
+        {"name": "DiffPair_100", "track_width": 0.16, "clearance": 0.18, "via_diameter": 0.45, "via_drill": 0.20, "diff_pair_width": 0.16, "diff_pair_gap": 0.18, "diff_pair_via_gap": 0.25},
+        {"name": "RF_50", "track_width": 0.33, "clearance": 0.25, "via_diameter": 0.45, "via_drill": 0.20},
         {"name": "Power", "track_width": 0.40, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Power_High", "track_width": 0.80, "clearance": 0.25, "via_diameter": 0.80, "via_drill": 0.40},
     ],
@@ -109,6 +126,9 @@ NETCLASS_PRESETS["pcbway_2layer"] = {
         {"name": "Signal", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Bus", "track_width": 0.25, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Clock", "track_width": 0.25, "clearance": 0.25, "via_diameter": 0.60, "via_drill": 0.30},
+        {"name": "DiffPair_90", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30, "diff_pair_width": 0.20, "diff_pair_gap": 0.18, "diff_pair_via_gap": 0.25},
+        {"name": "DiffPair_100", "track_width": 0.18, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30, "diff_pair_width": 0.18, "diff_pair_gap": 0.20, "diff_pair_via_gap": 0.25},
+        {"name": "RF_50", "track_width": 0.35, "clearance": 0.30, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Power", "track_width": 0.50, "clearance": 0.20, "via_diameter": 0.80, "via_drill": 0.40},
         {"name": "Power_High", "track_width": 1.00, "clearance": 0.25, "via_diameter": 1.00, "via_drill": 0.50},
     ],
@@ -120,6 +140,9 @@ NETCLASS_PRESETS["pcbway_4layer"] = {
         {"name": "Signal", "track_width": 0.18, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
         {"name": "Bus", "track_width": 0.20, "clearance": 0.15, "via_diameter": 0.45, "via_drill": 0.20},
         {"name": "Clock", "track_width": 0.20, "clearance": 0.20, "via_diameter": 0.45, "via_drill": 0.20},
+        {"name": "DiffPair_90", "track_width": 0.19, "clearance": 0.18, "via_diameter": 0.45, "via_drill": 0.20, "diff_pair_width": 0.19, "diff_pair_gap": 0.15, "diff_pair_via_gap": 0.25},
+        {"name": "DiffPair_100", "track_width": 0.16, "clearance": 0.18, "via_diameter": 0.45, "via_drill": 0.20, "diff_pair_width": 0.16, "diff_pair_gap": 0.18, "diff_pair_via_gap": 0.25},
+        {"name": "RF_50", "track_width": 0.33, "clearance": 0.25, "via_diameter": 0.45, "via_drill": 0.20},
         {"name": "Power", "track_width": 0.40, "clearance": 0.20, "via_diameter": 0.60, "via_drill": 0.30},
         {"name": "Power_High", "track_width": 0.80, "clearance": 0.25, "via_diameter": 0.80, "via_drill": 0.40},
     ],
@@ -512,34 +535,130 @@ def set_netclasses(
     }
 
 
+def parse_dru_clearances(
+    pcb_path: str,
+    net_names: list[str] | set[str],
+    net_to_class: dict[str, str] | None = None,
+) -> dict[str, float]:
+    """Parse `<stem>.kicad_dru` custom clearance rules and map matched nets to their minimum clearance (mm)."""
+    dru_path = Path(pcb_path).expanduser().resolve().with_suffix(".kicad_dru")
+    if not dru_path.is_file():
+        return {}
+    try:
+        raw = dru_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    per_net: dict[str, float] = {}
+    # Extract `(rule "name" ...)` blocks
+    idx = 0
+    while True:
+        pos = raw.find("(rule ", idx)
+        if pos == -1:
+            break
+        depth, j = 0, pos
+        while j < len(raw):
+            ch = raw[j]
+            if ch == '"':
+                j += 1
+                while j < len(raw) and raw[j] != '"':
+                    if raw[j] == "\\":
+                        j += 1
+                    j += 1
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        blk = raw[pos:j]
+        idx = j
+
+        c_pos = blk.find("(constraint clearance")
+        if c_pos == -1:
+            continue
+        cd, cj = 0, c_pos
+        while cj < len(blk):
+            if blk[cj] == "(":
+                cd += 1
+            elif blk[cj] == ")":
+                cd -= 1
+                if cd == 0:
+                    cj += 1
+                    break
+            cj += 1
+        c_blk = blk[c_pos:cj]
+        m_clr = re.search(r"\(min\s+([0-9.]+)\s*(mm|mil)?\)", c_blk)
+        if not m_clr:
+            continue
+        clr_mm = float(m_clr.group(1))
+        if (m_clr.group(2) or "mm").lower() == "mil":
+            clr_mm *= 0.0254
+
+        m_cond = re.search(r'\(condition\s+"([^"]+)"\)', blk)
+        if not m_cond:
+            continue
+        cond = m_cond.group(1)
+
+        # Match net names via A.NetName == '...', A.NetName.matches('...'), A.NetClass == '...', A.inNetClass('...')
+        exact_nets = set(re.findall(r"NetName\s*==\s*'([^']+)'", cond))
+        glob_pats = re.findall(r"NetName\.matches\(\s*'([^']+)'\s*\)", cond)
+        cls_names = set(re.findall(r"(?:NetClass\s*==\s*'|inNetClass\(\s*')([^']+)'", cond))
+
+        for raw_net in net_names:
+            net = str(raw_net).strip()
+            if not net:
+                continue
+            matched = False
+            if net in exact_nets or net.lstrip("/") in exact_nets:
+                matched = True
+            elif net_to_class and net_to_class.get(net) in cls_names:
+                matched = True
+            else:
+                for gp in glob_pats:
+                    try:
+                        if fnmatch.fnmatchcase(net, gp) or re.search(gp, net):
+                            matched = True
+                            break
+                    except re.error:
+                        if fnmatch.fnmatchcase(net, gp):
+                            matched = True
+                            break
+            if matched:
+                per_net[net] = max(per_net.get(net, 0.0), round(clr_mm, 4))
+    return per_net
+
+
 def resolve_netclasses_from_pro(
     pcb_path: str,
     net_names: list[str] | set[str],
 ) -> dict[str, dict[str, float]]:
-    """Resolve per-net full class rules (`track_width`, `clearance`, `via_diameter`, `via_drill`) from `<stem>.kicad_pro`."""
+    """Resolve per-net full class rules (`track_width`, `clearance`, `via_diameter`, `via_drill`) from `<stem>.kicad_pro` + `<stem>.kicad_dru`."""
     pro_path = Path(pcb_path).expanduser().resolve().with_suffix(".kicad_pro")
-    if not pro_path.is_file():
-        return {}
-    try:
-        data = json.loads(pro_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-    net_settings = data.get("net_settings") or {}
     class_map: dict[str, dict[str, float]] = {}
-    for cls in net_settings.get("classes") or []:
-        if isinstance(cls, dict) and cls.get("name"):
-            class_map[str(cls["name"])] = {
-                "track_width": float(cls.get("track_width", 0.25)),
-                "clearance": float(cls.get("clearance", 0.20)),
-                "via_diameter": float(cls.get("via_diameter", 0.6)),
-                "via_drill": float(cls.get("via_drill", 0.3)),
-            }
-
-    assignments = net_settings.get("netclass_assignments") or {}
-    patterns = net_settings.get("netclass_patterns") or []
+    assignments: dict[str, Any] = {}
+    patterns: list[Any] = []
+    if pro_path.is_file():
+        try:
+            data = json.loads(pro_path.read_text(encoding="utf-8"))
+            net_settings = data.get("net_settings") or {}
+            for cls in net_settings.get("classes") or []:
+                if isinstance(cls, dict) and cls.get("name"):
+                    class_map[str(cls["name"])] = {
+                        "track_width": float(cls.get("track_width", 0.25)),
+                        "clearance": float(cls.get("clearance", 0.20)),
+                        "via_diameter": float(cls.get("via_diameter", 0.6)),
+                        "via_drill": float(cls.get("via_drill", 0.3)),
+                    }
+            assignments = net_settings.get("netclass_assignments") or {}
+            patterns = net_settings.get("netclass_patterns") or []
+        except (OSError, json.JSONDecodeError):
+            pass
 
     resolved: dict[str, dict[str, float]] = {}
+    net_to_class: dict[str, str] = {}
     for raw_net in net_names:
         net = str(raw_net).strip()
         if not net:
@@ -553,8 +672,22 @@ def resolve_netclasses_from_pro(
                 if pat and (fnmatch.fnmatchcase(net, pat) or fnmatch.fnmatch(net.upper(), pat.upper())):
                     cls_name = str(pat_entry.get("netclass", ""))
                     break
+        if cls_name:
+            net_to_class[net] = str(cls_name)
         if cls_name and cls_name in class_map:
             resolved[net] = dict(class_map[cls_name])
+
+    dru_clrs = parse_dru_clearances(pcb_path, net_names, net_to_class=net_to_class)
+    for net, dru_clr in dru_clrs.items():
+        if net in resolved:
+            resolved[net]["clearance"] = max(resolved[net]["clearance"], dru_clr)
+        else:
+            resolved[net] = {
+                "track_width": 0.25,
+                "clearance": dru_clr,
+                "via_diameter": 0.6,
+                "via_drill": 0.3,
+            }
     return resolved
 
 

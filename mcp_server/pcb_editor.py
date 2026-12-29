@@ -184,17 +184,13 @@ def _format_net_token(net_id: int, id_to_name: dict[int, str], uses_int_ids: boo
     return f'(net "{id_to_name[net_id]}")'
 
 
-def _resolve_net_id(net_spec: str | int, name_to_id: dict[str, int], id_to_name: dict[int, str]) -> int:
-    """Resolve a net name or integer net ID into a validated integer net ID.
-
-    Args:
-        net_spec: Net name string (e.g. `"/SW17_D"` or `"GND"`) or integer net ID.
-        name_to_id: Mapping from net name to integer ID.
-        id_to_name: Mapping from integer ID to net name.
-
-    Returns:
-        Validated integer net ID.
-    """
+def _resolve_net_id(
+    net_spec: str | int,
+    name_to_id: dict[str, int],
+    id_to_name: dict[int, str],
+    allow_inline_register: bool = False,
+) -> int:
+    """Resolve a net name or integer net ID into a validated integer net ID."""
     if isinstance(net_spec, int):
         if net_spec in id_to_name:
             return net_spec
@@ -208,6 +204,11 @@ def _resolve_net_id(net_spec: str | int, name_to_id: dict[str, int], id_to_name:
         return name_to_id[f"/{raw}"]
     if raw.startswith("/") and raw[1:] in name_to_id:
         return name_to_id[raw[1:]]
+    if allow_inline_register and raw:
+        next_id = max(id_to_name.keys(), default=0) + 1
+        name_to_id[raw] = next_id
+        id_to_name[next_id] = raw
+        return next_id
     raise ValueError(f"Unknown net '{net_spec}'. Available nets: {sorted(name_to_id)[:30]}")
 
 
@@ -424,6 +425,95 @@ def _format_cutout_items(cutouts: list[dict[str, Any]], sw: float) -> list[str]:
         else:
             raise ValueError(f"Unsupported cutout type '{ctype}'. Use: rect, circle, polygon, slot.")
     return items
+
+
+def _build_mouse_bites_blocks(outline: dict[str, Any], sw: float = 0.1) -> tuple[list[str], list[str]]:
+    """Generate break-away routed cutout slots and a `board_only` NPTH mouse-bite footprint.
+
+    Args:
+        outline: Board outline dict containing a `mouse_bites` spec:
+            `{axis: 'vertical'|'horizontal', gap_start_mm, gap_width_mm, tab_positions_mm,
+            tab_width_mm=6.0, hole_drill_mm=0.55, holes_per_edge=5, ref='MB_TABS'}`.
+        sw: `Edge.Cuts` stroke width in mm.
+
+    Returns:
+        Tuple `(edge_cut_blocks, footprint_blocks)`.
+    """
+    mb = outline.get("mouse_bites")
+    if not isinstance(mb, dict):
+        return [], []
+
+    x0 = float(outline.get("x", outline.get("x_mm", outline.get("min_x", 0.0))))
+    y0 = float(outline.get("y", outline.get("y_mm", outline.get("min_y", 0.0))))
+    w = float(outline.get("width", outline.get("width_mm", float(outline.get("max_x", x0 + 100.0)) - x0)))
+    h = float(outline.get("height", outline.get("height_mm", float(outline.get("max_y", y0 + 80.0)) - y0)))
+    x1, y1 = x0 + w, y0 + h
+
+    axis = str(mb.get("axis", "vertical")).strip().lower()
+    gap_start = float(mb.get("gap_start_mm", x0 + w * 0.7 if axis == "vertical" else y0 + h * 0.7))
+    gap_w = max(2.0, float(mb.get("gap_width_mm", 5.0)))
+    gap_end = gap_start + gap_w
+    tab_w = max(2.0, float(mb.get("tab_width_mm", 6.0)))
+    drill = max(0.35, float(mb.get("hole_drill_mm", 0.55)))
+    n_holes = max(2, int(mb.get("holes_per_edge", 5)))
+    ref = str(mb.get("ref", "MB_TABS")).strip() or "MB_TABS"
+
+    span_start, span_end = (y0, y1) if axis == "vertical" else (x0, x1)
+    raw_tabs = mb.get("tab_positions_mm")
+    if isinstance(raw_tabs, list) and raw_tabs:
+        tab_centers = sorted(float(t) for t in raw_tabs)
+    else:
+        span_len = span_end - span_start
+        tab_centers = [span_start + span_len * f for f in (0.2, 0.5, 0.8)]
+
+    # Build internal routed rectangular cutouts between tabs (inset 1.5 mm from outer edges so outer Edge.Cuts stays closed)
+    margin = float(mb.get("outer_margin_mm", 1.5))
+    intervals: list[tuple[float, float]] = []
+    cur = span_start + margin
+    for tc in tab_centers:
+        t0 = max(cur, tc - tab_w * 0.5)
+        t1 = min(span_end - margin, tc + tab_w * 0.5)
+        if t0 - cur >= 1.0:
+            intervals.append((cur, t0))
+        cur = max(cur, t1)
+    if (span_end - margin) - cur >= 1.0:
+        intervals.append((cur, span_end - margin))
+
+    edge_items: list[str] = []
+    for a, b in intervals:
+        if axis == "vertical":
+            cut_spec = {"type": "rect", "min_x": gap_start, "min_y": a, "max_x": gap_end, "max_y": b}
+        else:
+            cut_spec = {"type": "rect", "min_x": a, "min_y": gap_start, "max_x": b, "max_y": gap_end}
+        edge_items.extend(_format_cutout_items([cut_spec], sw))
+
+    # Build NPTH mouse-bite perforation footprint along both break-away edges of every tab
+    pad_lines: list[str] = []
+    pitch = (tab_w - 1.2) / max(1, n_holes - 1) if n_holes > 1 else 0.0
+    for tc in tab_centers:
+        start_c = tc - (tab_w - 1.2) * 0.5
+        for edge_pos in (gap_start, gap_end):
+            for k in range(n_holes):
+                c_pos = start_c + k * pitch
+                hx, hy = (edge_pos, c_pos) if axis == "vertical" else (c_pos, edge_pos)
+                pad_lines.append(
+                    f'\t\t(pad "" np_thru_hole circle (at {round(hx, 4):g} {round(hy, 4):g}) '
+                    f'(size {drill:g} {drill:g}) (drill {drill:g}) (layers "*.Cu" "*.Mask") '
+                    f'(uuid "{uuid.uuid4()}"))'
+                )
+
+    fp_block = (
+        f'\t(footprint "MouseBites:Breakaway_Tabs"\n'
+        f'\t\t(layer "F.Cu")\n'
+        f'\t\t(uuid "{uuid.uuid4()}")\n'
+        f'\t\t(at 0 0)\n'
+        f'\t\t(property "Reference" "{ref}" (at 0 0) (layer "F.Fab") (hide yes) (uuid "{uuid.uuid4()}") (effects (font (size 1 1) (thickness 0.15))))\n'
+        f'\t\t(property "Value" "MOUSE_BITES" (at 0 0) (layer "F.Fab") (hide yes) (uuid "{uuid.uuid4()}") (effects (font (size 1 1) (thickness 0.15))))\n'
+        f'\t\t(attr board_only exclude_from_pos_files exclude_from_bom)\n'
+        + "\n".join(pad_lines)
+        + "\n\t)"
+    )
+    return edge_items, [fp_block]
 
 
 def _format_edge_cuts(outline: dict[str, Any]) -> list[str]:
@@ -1172,12 +1262,15 @@ def _format_graphic_item(spec: dict[str, Any]) -> str:
         size = float(spec.get("size", 1.0))
         thick = float(spec.get("thickness", 0.15))
         rot_str = f" {rot:g}" if rot else ""
+        is_back = layer in ("B.SilkS", "B.Silkscreen", "B.Fab")
+        mirror = bool(spec.get("mirror", is_back))
+        just_str = " (justify mirror)" if mirror else ""
         return (
             f'\t(gr_text "{txt}"\n'
             f"\t\t(at {x:g} {y:g}{rot_str})\n"
             f'\t\t(layer "{layer}")\n'
             f'\t\t(uuid "{uid}")\n'
-            f"\t\t(effects (font (size {size:g} {size:g}) (thickness {thick:g})))\n"
+            f"\t\t(effects (font (size {size:g} {size:g}) (thickness {thick:g})){just_str})\n"
             f"\t)"
         )
     if kind in ("rect", "gr_rect"):
@@ -1356,8 +1449,21 @@ def edit_pcb_layout(
             }
 
     appended_blocks: list[str] = []
+    added_edge_items = 0
     if effective_outline:
-        appended_blocks.extend(_format_edge_cuts(effective_outline))
+        edge_blocks = _format_edge_cuts(effective_outline)
+        mb_edges, mb_fps = _build_mouse_bites_blocks(effective_outline, sw=float(effective_outline.get("stroke_width", 0.1)))
+        edge_blocks.extend(mb_edges)
+        added_edge_items = len(edge_blocks)
+        appended_blocks.extend(edge_blocks)
+        if mb_fps:
+            # Remove stale MB_TABS footprint before inserting updated mouse-bites
+            mb_ref = str((effective_outline.get("mouse_bites") or {}).get("ref", "MB_TABS")).strip() or "MB_TABS"
+            stale_fps = _extract_top_level_blocks(updated_text, {"footprint"})
+            for s_i, e_i, _tag, blk in reversed(stale_fps):
+                if re.search(rf'\(property\s+"Reference"\s+"{re.escape(mb_ref)}"', blk):
+                    updated_text = updated_text[:s_i] + updated_text[e_i:]
+            appended_blocks.extend(mb_fps)
 
     added_zones = 0
     if zones:
@@ -1410,7 +1516,7 @@ def edit_pcb_layout(
         "missing_footprints": sorted(set(placements) - set(moved_refs)),
         "removed_edge_items": removed_edge_items,
         "removed_graphics_items": removed_gfx_items,
-        "added_edge_items": len(_format_edge_cuts(effective_outline)) if effective_outline else 0,
+        "added_edge_items": added_edge_items,
         "removed_zones": removed_zones,
         "added_zones": added_zones,
         "added_graphics": added_graphics,
@@ -1472,6 +1578,23 @@ def add_footprints_to_pcb(
         block = re.sub(r'(\(property\s+"Reference"\s+")([^"]+)(")', rf'\g<1>{ref}\g<3>', block, count=1)
         if item.get("value") is not None:
             block = re.sub(r'(\(property\s+"Value"\s+")([^"]+)(")', rf'\g<1>{str(item["value"])}\g<3>', block, count=1)
+        if item.get("board_only") or item.get("exclude_from_bom") or item.get("exclude_from_pos_files"):
+            attr_tokens: list[str] = []
+            if item.get("board_only"):
+                attr_tokens.extend(["board_only", "exclude_from_pos_files", "exclude_from_bom"])
+            else:
+                if item.get("exclude_from_pos_files"):
+                    attr_tokens.append("exclude_from_pos_files")
+                if item.get("exclude_from_bom"):
+                    attr_tokens.append("exclude_from_bom")
+            attr_str = "(attr " + " ".join(dict.fromkeys(attr_tokens)) + ")"
+            if re.search(r"\(attr\s+[^\)]+\)", block):
+                block = re.sub(r"\(attr\s+[^\)]+\)", attr_str, block, count=1)
+            else:
+                ins_attr = block.find("\n\t(pad ")
+                if ins_attr == -1:
+                    ins_attr = block.rfind(")")
+                block = block[:ins_attr] + f"\n\t{attr_str}" + block[ins_attr:]
         block = re.sub(r'\(uuid\s+"[^"]+"\)', lambda _: f'(uuid "{uuid.uuid4()}")', block)
         blocks.append(block)
         added.append(ref)
@@ -1621,6 +1744,7 @@ def edit_pcb_traces(
                     expanded_segments.append({"start": [x1, y1], "end": [x2, y2], "width": bwidth, "layer": blayer, "net": bnet})
 
     new_blocks: list[str] = []
+    allow_inline_new = not uses_int_ids
     added_seg_count = 0
     for seg in expanded_segments:
         sx, sy = float(seg["start"][0]), float(seg["start"][1])
@@ -1629,7 +1753,7 @@ def edit_pcb_traces(
             continue
         width = float(seg.get("width", 0.3))
         layer = str(seg.get("layer", "F.Cu"))
-        nid = _resolve_net_id(seg["net"], name_to_id, id_to_name)
+        nid = _resolve_net_id(seg["net"], name_to_id, id_to_name, allow_inline_register=allow_inline_new)
         ntok = _format_net_token(nid, id_to_name, uses_int_ids)
         new_blocks.append(_format_segment(sx, sy, ex, ey, width, layer, ntok))
         added_seg_count += 1
@@ -1641,7 +1765,7 @@ def edit_pcb_traces(
         ex, ey = float(arc["end"][0]), float(arc["end"][1])
         width = float(arc.get("width", 0.3))
         layer = str(arc.get("layer", "F.Cu"))
-        nid = _resolve_net_id(arc["net"], name_to_id, id_to_name)
+        nid = _resolve_net_id(arc["net"], name_to_id, id_to_name, allow_inline_register=allow_inline_new)
         ntok = _format_net_token(nid, id_to_name, uses_int_ids)
         new_blocks.append(_format_arc(sx, sy, mx, my, ex, ey, width, layer, ntok))
         added_arc_count += 1
@@ -1652,7 +1776,7 @@ def edit_pcb_traces(
         size = float(via.get("size", 0.6))
         drill = float(via.get("drill", 0.3))
         layers = [str(x) for x in via.get("layers", ["F.Cu", "B.Cu"])]
-        nid = _resolve_net_id(via["net"], name_to_id, id_to_name)
+        nid = _resolve_net_id(via["net"], name_to_id, id_to_name, allow_inline_register=allow_inline_new)
         ntok = _format_net_token(nid, id_to_name, uses_int_ids)
         new_blocks.append(_format_via(vx, vy, size, drill, layers, ntok))
         added_via_count += 1
@@ -1714,22 +1838,10 @@ def _simplify_grid_path(
     width: float,
     via_size: float,
     via_drill: float,
+    layers: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Convert a 3D grid path `[(layer_idx, gx, gy), ...]` into simplified segment and via dicts.
-
-    Args:
-        path: Sequence of `(layer_idx, gx, gy)` grid states (`0` for `F.Cu`, `1` for `B.Cu`).
-        gx_to_x: Callable converting grid X index to board X in mm.
-        gy_to_y: Callable converting grid Y index to board Y in mm.
-        net_name: Net name string.
-        width: Trace width in mm.
-        via_size: Via outer diameter in mm.
-        via_drill: Via drill diameter in mm.
-
-    Returns:
-        Tuple of `(segments_list, vias_list)`.
-    """
-    layers = ["F.Cu", "B.Cu"]
+    """Convert a 3D grid path `[(layer_idx, gx, gy), ...]` into simplified segment and via dicts."""
+    layers = list(layers) if layers else ["F.Cu", "B.Cu"]
     segments: list[dict[str, Any]] = []
     vias: list[dict[str, Any]] = []
     if len(path) < 2:
@@ -2060,7 +2172,7 @@ def _run_freerouting(
     dest_pcb: Path,
     java_bin: Path,
     jar_path: Path,
-    timeout_s: int = 120,
+    timeout_s: int = 180,
     trace_width_mm: float = 0.25,
     clearance_mm: float = 0.2,
     via_size_mm: float = 0.6,
@@ -2068,8 +2180,11 @@ def _run_freerouting(
     net_widths: dict[str, float] | None = None,
     min_track_width_mm: float = 0.2,
     auto_neckdown: bool = True,
+    route_layers: list[str] | None = None,
+    exclude_nets: set[str] | list[str] | None = None,
+    max_passes: int = 10,
 ) -> dict[str, Any]:
-    """Export pure-Python Specctra `.dsn`, run Freerouting CLI, import `.ses`, and widen open-board trunks."""
+    """Export pure-Python Specctra `.dsn`, run single-threaded (`-mt 1`) Freerouting CLI, import `.ses`, and widen trunks."""
     import specctra_bridge
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -2086,16 +2201,42 @@ def _run_freerouting(
             via_drill_mm=via_drill_mm,
             net_widths=net_widths,
             min_width_mm=min_track_width_mm,
+            route_layers=route_layers,
+            exclude_nets=exclude_nets,
+            protect_unassigned_pins=True,
         )
 
+        mp_str = str(max(1, int(max_passes)))
+        cmd_v1 = [
+            str(java_bin), "-jar", str(jar_path),
+            "-de", str(dsn_path), "-do", str(ses_path),
+            "-mp", mp_str, "-mt", "1", "-da", "-dct", "0",
+        ]
         res_fr = subprocess.run(
-            [str(java_bin), "-jar", str(jar_path), "-de", str(dsn_path), "-do", str(ses_path), "-mp", "20"],
+            cmd_v1,
             capture_output=True,
             text=True,
             timeout=max(30, int(timeout_s)),
         )
         if res_fr.returncode != 0 or not ses_path.is_file():
-            raise RuntimeError(f"Freerouting failed: {res_fr.stderr or res_fr.stdout}")
+            # Fallback for Freerouting 2.x CLI where -da / -mt were replaced
+            cmd_v2 = [
+                str(java_bin), "-jar", str(jar_path),
+                "-de", str(dsn_path), "-do", str(ses_path),
+                f"--router.autorouter.max_passes={mp_str}",
+                "--router.max_threads=1",
+                "--feature_flags.offline_mode=true",
+            ]
+            res_fr2 = subprocess.run(
+                cmd_v2,
+                capture_output=True,
+                text=True,
+                timeout=max(30, int(timeout_s)),
+            )
+            if res_fr2.returncode != 0 or not ses_path.is_file():
+                raise RuntimeError(
+                    f"Freerouting failed: {res_fr.stderr or res_fr.stdout} | v2 fallback: {res_fr2.stderr or res_fr2.stdout}"
+                )
 
         ses_routes = specctra_bridge.import_specctra_ses(
             ses_path=ses_path,
@@ -2126,6 +2267,7 @@ def _run_freerouting(
         "status": "ok",
         "saved_path": str(dest_pcb),
         "dsn_capped_nets": dsn_meta.get("capped_nets", {}),
+        "dsn_obstacle_pins": dsn_meta.get("obstacle_pin_count", 0),
         "imported_segments": len(ses_routes["segments"]),
         "imported_vias": len(ses_routes["vias"]),
     }
@@ -2141,7 +2283,15 @@ def fanout_power_vias(
     clearance_mm: float = 0.2,
     output_path: str | None = None,
 ) -> dict[str, Any]:
-    """Generate short SMD escape stubs + vias to internal copper planes (`In1.Cu`/`In2.Cu`) for power/ground nets."""
+    """Generate short SMD escape stubs + vias to internal copper planes (`In1.Cu`/`In2.Cu`), with local A* escape fallback."""
+    try:
+        import electrical_editor
+        import spatial_index
+        from core.rule_engine import _extract_keepout_zones, _point_in_polygon
+    except ImportError:
+        from . import electrical_editor, spatial_index
+        from .core.rule_engine import _extract_keepout_zones, _point_in_polygon
+
     source, dest, lock_info = _resolve_target_and_output(pcb_path, output_path, suffix="_fanout")
     resolved, tree = pcb_inspector._parse_pcb_file(str(source))
     net_map = pcb_inspector._extract_net_map(tree)
@@ -2149,6 +2299,15 @@ def fanout_power_vias(
     existing_segs = pcb_inspector._extract_segments(tree, net_map)
     existing_vias = pcb_inspector._extract_vias(tree, net_map)
     bbox = pcb_inspector._extract_board_bbox(tree)
+    keepouts = _extract_keepout_zones(tree)
+    sidx = spatial_index.BoardSpatialIndex(str(source))
+    all_net_names = {str(p.get("net", "")) for p in all_pads if p.get("net")} | {str(s.get("net", "")) for s in existing_segs if s.get("net")}
+    pro_rules = electrical_editor.resolve_netclasses_from_pro(str(source), all_net_names)
+
+    def _pair_clearance(net_a: str, net_b: str) -> float:
+        ca = float((pro_rules.get(net_a) or {}).get("clearance", clearance_mm))
+        cb = float((pro_rules.get(net_b) or {}).get("clearance", clearance_mm))
+        return max(float(clearance_mm), ca, cb)
 
     zone_nets: set[str] = set()
     for znode in pcb_inspector._child_nodes(tree, "zone"):
@@ -2175,26 +2334,24 @@ def fanout_power_vias(
     skipped_pads: list[str] = []
 
     def _via_clear(vx: float, vy: float, pad_net: str, pad_layer: str) -> bool:
-        """Check whether candidate via `(vx, vy)` clears board edges, pads, segments, and existing vias."""
-        if bbox is not None:
-            margin = via_rad + clearance_mm + 0.2
-            if (
-                vx < float(bbox["min_x"]) + margin
-                or vy < float(bbox["min_y"]) + margin
-                or vx > float(bbox["max_x"]) - margin
-                or vy > float(bbox["max_y"]) - margin
-            ):
+        """Check whether candidate via `(vx, vy)` clears board polygon/cutouts, keepouts, pads, segments, and vias."""
+        if not sidx.point_inside_board(vx, vy, margin_mm=via_rad + clearance_mm + 0.15):
+            return False
+        for ko in keepouts:
+            if (ko["flags"].get("vias") or ko["flags"].get("tracks")) and _point_in_polygon(vx, vy, ko["polygon"]):
                 return False
         for opad in all_pads:
             opx, opy = float(opad["x"]), float(opad["y"])
             hsx = float(opad.get("size_x", 1.0)) * 0.5
             hsy = float(opad.get("size_y", 1.0)) * 0.5
-            req = (0.05 if str(opad.get("net", "")) == pad_net else clearance_mm) + via_rad
+            onet = str(opad.get("net", ""))
+            req = (0.05 if onet == pad_net else _pair_clearance(pad_net, onet)) + via_rad
             if (opx - hsx - req) <= vx <= (opx + hsx + req) and (opy - hsy - req) <= vy <= (opy + hsy + req):
                 return False
         for ov in existing_vias + [{"x": v["at"][0], "y": v["at"][1], "size": v["size"], "net": v["net"]} for v in new_vias]:
             d = math.hypot(vx - float(ov["x"]), vy - float(ov["y"]))
-            req = via_rad + float(ov.get("size", via_size_mm)) * 0.5 + (0.1 if str(ov.get("net", "")) == pad_net else clearance_mm)
+            onet = str(ov.get("net", ""))
+            req = via_rad + float(ov.get("size", via_size_mm)) * 0.5 + (0.15 if onet == pad_net else _pair_clearance(pad_net, onet))
             if d < req:
                 return False
         for oseg in existing_segs + [
@@ -2209,12 +2366,11 @@ def fanout_power_vias(
             }
             for s in new_segs
         ]:
-            if str(oseg.get("net", "")) == pad_net:
-                continue
-            if str(oseg.get("layer", "")) not in (pad_layer, "F.Cu", "B.Cu"):
+            onet = str(oseg.get("net", ""))
+            if onet == pad_net:
                 continue
             d = _point_to_seg_dist(vx, vy, float(oseg["x1"]), float(oseg["y1"]), float(oseg["x2"]), float(oseg["y2"]))
-            if d < via_rad + float(oseg.get("width", 0.25)) * 0.5 + clearance_mm:
+            if d < via_rad + float(oseg.get("width", 0.25)) * 0.5 + _pair_clearance(pad_net, onet):
                 return False
         return True
 
@@ -2230,7 +2386,8 @@ def fanout_power_vias(
         """Check that the pad-to-via stub segment clears foreign-net pads, segments, and vias on `pad_layer`."""
         half_w = stub_w * 0.5
         for opad in all_pads:
-            if str(opad.get("net", "")) == pad_net:
+            onet = str(opad.get("net", ""))
+            if onet == pad_net:
                 continue
             op_lyrs = opad.get("layers", [])
             if not ("*.Cu" in op_lyrs or pad_layer in op_lyrs):
@@ -2239,7 +2396,7 @@ def fanout_power_vias(
             hsx = float(opad.get("size_x", 1.0)) * 0.5
             hsy = float(opad.get("size_y", 1.0)) * 0.5
             d_rect = _seg_to_rect_dist(sx, sy, ex, ey, opx - hsx, opy - hsy, opx + hsx, opy + hsy)
-            if d_rect < half_w + clearance_mm:
+            if d_rect < half_w + _pair_clearance(pad_net, onet):
                 return False
         for oseg in existing_segs + [
             {
@@ -2253,7 +2410,8 @@ def fanout_power_vias(
             }
             for s in new_segs
         ]:
-            if str(oseg.get("net", "")) == pad_net or str(oseg.get("layer", "")) != pad_layer:
+            onet = str(oseg.get("net", ""))
+            if onet == pad_net or str(oseg.get("layer", "")) != pad_layer:
                 continue
             d_seg = _seg_to_seg_dist(
                 sx,
@@ -2265,15 +2423,90 @@ def fanout_power_vias(
                 float(oseg["x2"]),
                 float(oseg["y2"]),
             )
-            if d_seg < half_w + float(oseg.get("width", 0.25)) * 0.5 + clearance_mm:
+            if d_seg < half_w + float(oseg.get("width", 0.25)) * 0.5 + _pair_clearance(pad_net, onet):
                 return False
         for ov in existing_vias + [{"x": v["at"][0], "y": v["at"][1], "size": v["size"], "net": v["net"]} for v in new_vias]:
-            if str(ov.get("net", "")) == pad_net:
+            onet = str(ov.get("net", ""))
+            if onet == pad_net:
                 continue
             d_via = _point_to_seg_dist(float(ov["x"]), float(ov["y"]), sx, sy, ex, ey)
-            if d_via < half_w + float(ov.get("size", via_size_mm)) * 0.5 + clearance_mm:
+            if d_via < half_w + float(ov.get("size", via_size_mm)) * 0.5 + _pair_clearance(pad_net, onet):
                 return False
         return True
+
+    def _local_astar_fanout(px: float, py: float, stub_w: float, pad_net: str, pad_layer: str) -> bool:
+        """Local 8-direction Dijkstra escape on `pad_layer` to nearest clean via or same-net via within 5 mm."""
+        step = 0.25
+        max_r = 5.0
+        half_n = int(round(max_r / step))
+        all_same_vias = [
+            (float(v["x"]), float(v["y"])) for v in existing_vias if str(v.get("net", "")) == pad_net
+        ] + [
+            (float(v["at"][0]), float(v["at"][1])) for v in new_vias if str(v.get("net", "")) == pad_net
+        ]
+        pq: list[tuple[float, int, int]] = [(0.0, 0, 0)]
+        dist_map: dict[tuple[int, int], float] = {(0, 0): 0.0}
+        parent_map: dict[tuple[int, int], tuple[int, int] | None] = {(0, 0): None}
+        moves = [
+            (1, 0, step), (-1, 0, step), (0, 1, step), (0, -1, step),
+            (1, 1, step * 1.4142), (1, -1, step * 1.4142), (-1, 1, step * 1.4142), (-1, -1, step * 1.4142),
+        ]
+
+        def _xy(ix: int, iy: int) -> tuple[float, float]:
+            return (round(px + ix * step, 4), round(py + iy * step, 4))
+
+        iters = 0
+        while pq and iters < 2500:
+            iters += 1
+            g, ix, iy = heapq.heappop(pq)
+            if g > dist_map.get((ix, iy), 1e9) + 1e-6:
+                continue
+            cx, cy = _xy(ix, iy)
+            if g >= 0.45:
+                # Tie into an existing same-net via?
+                for svx, svy in all_same_vias:
+                    if math.hypot(cx - svx, cy - svy) <= 0.65 and _stub_clear(cx, cy, svx, svy, stub_w, pad_net, pad_layer):
+                        pts = [(svx, svy)]
+                        cur: tuple[int, int] | None = (ix, iy)
+                        while cur is not None:
+                            pts.append(_xy(*cur))
+                            cur = parent_map[cur]
+                        pts.reverse()
+                        for a, b in zip(pts, pts[1:]):
+                            if math.hypot(b[0] - a[0], b[1] - a[1]) > 0.01:
+                                new_segs.append({"start": [a[0], a[1]], "end": [b[0], b[1]], "width": stub_w, "layer": pad_layer, "net": pad_net, "locked": True})
+                        return True
+                # Drop a clean new via right here?
+                if g >= 0.70 and _via_clear(cx, cy, pad_net, pad_layer):
+                    pts = []
+                    cur = (ix, iy)
+                    while cur is not None:
+                        pts.append(_xy(*cur))
+                        cur = parent_map[cur]
+                    pts.reverse()
+                    for a, b in zip(pts, pts[1:]):
+                        if math.hypot(b[0] - a[0], b[1] - a[1]) > 0.01:
+                            new_segs.append({"start": [a[0], a[1]], "end": [b[0], b[1]], "width": stub_w, "layer": pad_layer, "net": pad_net, "locked": True})
+                    new_vias.append({"at": [cx, cy], "size": via_size_mm, "drill": via_drill_mm, "layers": ["F.Cu", "B.Cu"], "net": pad_net, "locked": True})
+                    return True
+            if g > max_r * 1.3:
+                continue
+            for dx, dy, cost in moves:
+                nx_i, ny_i = ix + dx, iy + dy
+                if abs(nx_i) > half_n or abs(ny_i) > half_n:
+                    continue
+                ng = g + cost
+                if ng >= dist_map.get((nx_i, ny_i), 1e9):
+                    continue
+                tx, ty = _xy(nx_i, ny_i)
+                if not sidx.point_inside_board(tx, ty, margin_mm=stub_w * 0.5 + clearance_mm):
+                    continue
+                if not _stub_clear(cx, cy, tx, ty, stub_w, pad_net, pad_layer):
+                    continue
+                dist_map[(nx_i, ny_i)] = ng
+                parent_map[(nx_i, ny_i)] = (ix, iy)
+                heapq.heappush(pq, (ng, nx_i, ny_i))
+        return False
 
     for pad in all_pads:
         pnet = str(pad.get("net", ""))
@@ -2340,6 +2573,8 @@ def fanout_power_vias(
             if placed:
                 break
         if not placed:
+            placed = _local_astar_fanout(px, py, stub_w, pnet, pad_lyr)
+        if not placed:
             skipped_pads.append(f"{ref}.{pad.get('pad_number', '?')}")
 
     write_res = edit_pcb_traces(
@@ -2373,34 +2608,53 @@ def autoroute_pcb_nets(
     auto_neckdown: bool = True,
     router: str = "auto",
     freerouting_jar: str | None = None,
-    freerouting_timeout_s: int = 120,
+    freerouting_timeout_s: int = 180,
     min_track_width_mm: float = 0.2,
     cleanup_with_astar: bool = False,
     auto_fanout: bool = True,
+    route_first: bool | None = None,
+    route_layers: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Autoroute unrouted connections using Freerouting (with DSN net-width rules) or built-in Python A*."""
+    """Autoroute unrouted connections using single-threaded Freerouting (route-first on 4+L) or keepout/cutout-aware A*."""
     source = Path(pcb_path).expanduser().resolve()
     if not source.is_file():
         raise FileNotFoundError(f"PCB file does not exist: {source}")
 
     source_text = source.read_text(encoding="utf-8", errors="replace")
+    is_multilayer = '"In1.Cu"' in source_text or '"In2.Cu"' in source_text
+    use_route_first = is_multilayer if route_first is None else bool(route_first)
+
+    # Identify internal copper plane nets (In1.Cu/In2.Cu zones) so route-first excludes them from Freerouting
+    internal_plane_nets: set[str] = set()
+    if is_multilayer:
+        try:
+            _, _tree_tmp = pcb_inspector._parse_pcb_file(str(source))
+            _nmap_tmp = pcb_inspector._extract_net_map(_tree_tmp)
+            for _z in pcb_inspector._extract_zones(_tree_tmp, _nmap_tmp):
+                _z_lyrs = _z.get("layers") or [l.strip() for l in str(_z.get("layer", "")).split(",") if l.strip()]
+                if any(l in ("In1.Cu", "In2.Cu") for l in _z_lyrs) and _z.get("net"):
+                    internal_plane_nets.add(str(_z["net"]))
+        except Exception:
+            pass
+
     fanout_summary: dict[str, Any] | None = None
-    if auto_fanout and allow_vias and ('"In1.Cu"' in source_text or '"In2.Cu"' in source_text):
+    if auto_fanout and allow_vias and is_multilayer and not use_route_first:
         try:
             fanout_res = fanout_power_vias(
                 pcb_path=str(source),
                 via_size_mm=via_size_mm,
                 via_drill_mm=via_drill_mm,
                 clearance_mm=clearance_mm,
-                output_path=output_path or str(source),
+                output_path=output_path,
             )
             if fanout_res.get("status") in ("ok", "ok_staged"):
                 fanout_summary = {
-                    "added_vias": fanout_res.get("added_vias", 0),
-                    "added_segments": fanout_res.get("added_segments", 0),
+                    "fanned_out_pads": fanout_res.get("fanned_out_pads", 0),
+                    "skipped_pads": fanout_res.get("skipped_pads", []),
                 }
-                if fanout_res.get("output_path"):
-                    source = Path(str(fanout_res["output_path"])).expanduser().resolve()
+                saved_f = fanout_res.get("saved_path") or fanout_res.get("output_path")
+                if saved_f:
+                    source = Path(str(saved_f)).expanduser().resolve()
                     source_text = source.read_text(encoding="utf-8", errors="replace")
         except Exception:
             fanout_summary = None
@@ -2439,7 +2693,27 @@ def autoroute_pcb_nets(
                     net_widths=net_widths,
                     min_track_width_mm=min_track_width_mm,
                     auto_neckdown=auto_neckdown,
+                    route_layers=route_layers,
+                    exclude_nets=(internal_plane_nets if (use_route_first and internal_plane_nets) else None),
                 )
+                # Post-route fanout when using route-first on 4+L boards (avoids walling off fine-pitch ICs!)
+                if auto_fanout and allow_vias and is_multilayer and use_route_first:
+                    try:
+                        fanout_res = fanout_power_vias(
+                            pcb_path=str(dest_pcb),
+                            nets=(sorted(internal_plane_nets) if internal_plane_nets else None),
+                            via_size_mm=via_size_mm,
+                            via_drill_mm=via_drill_mm,
+                            clearance_mm=clearance_mm,
+                            output_path=str(dest_pcb),
+                        )
+                        fanout_summary = {
+                            "mode": "post_route",
+                            "fanned_out_pads": fanout_res.get("fanned_out_pads", 0),
+                            "skipped_pads": fanout_res.get("skipped_pads", []),
+                        }
+                    except Exception:
+                        pass
                 zones_refilled = False
                 if "(zone" in dest_pcb.read_text(encoding="utf-8"):
                     try:
@@ -2478,11 +2752,14 @@ def autoroute_pcb_nets(
                         net_widths=net_widths,
                         auto_neckdown=auto_neckdown,
                         router="astar",
+                        route_layers=route_layers,
                     )
                     return {
                         **cleanup_res,
                         "status": "ok" if dest_pcb == source else "ok_staged",
                         "router_used": "freerouting+astar_cleanup",
+                        "route_first": use_route_first,
+                        "fanout_summary": fanout_summary,
                         "zones_refilled": zones_refilled,
                         "cleanup_nets": remaining_nets,
                         "source_pcb": str(source),
@@ -2492,6 +2769,8 @@ def autoroute_pcb_nets(
                 return {
                     "status": "ok" if dest_pcb == source else "ok_staged",
                     "router_used": "freerouting",
+                    "route_first": use_route_first,
+                    "fanout_summary": fanout_summary,
                     "zones_refilled": zones_refilled,
                     "source_pcb": str(source),
                     "saved_path": fr_res["saved_path"],
@@ -2551,8 +2830,38 @@ def autoroute_pcb_nets(
         """Convert grid Y index to board Y coordinate (mm)."""
         return round(min_y + gy * step, 4)
 
-    blocked: list[dict[tuple[int, int], set[str]]] = [{}, {}]
+    try:
+        import spatial_index
+        from core.rule_engine import _extract_keepout_zones, _point_in_polygon
+    except ImportError:
+        from . import spatial_index
+        from .core.rule_engine import _extract_keepout_zones, _point_in_polygon
+
+    sidx_astar = spatial_index.BoardSpatialIndex(str(source))
+    astar_keepouts = _extract_keepout_zones(tree)
+    astar_layers = list(route_layers) if route_layers else ["F.Cu", "B.Cu"]
+    if "F.Cu" not in astar_layers:
+        astar_layers.insert(0, "F.Cu")
+    n_astar_layers = len(astar_layers)
+    blocked: list[dict[tuple[int, int], set[str]]] = [{} for _ in range(n_astar_layers)]
     keepout = clearance_mm + trace_width_mm * 0.5 + step * 0.5
+
+    # Pre-block outside-board / cutout cells and keepout-zone cells across relevant layers
+    if sidx_astar.cutouts or astar_keepouts:
+        for gx in range(nx):
+            wx = gx_to_x(gx)
+            for gy in range(ny):
+                wy = gy_to_y(gy)
+                if not sidx_astar.point_inside_board(wx, wy, margin_mm=edge_margin * 0.6):
+                    for li in range(n_astar_layers):
+                        blocked[li].setdefault((gx, gy), set()).add("__BOARD_CUTOUT__")
+                    continue
+                for ko in astar_keepouts:
+                    if (ko["flags"].get("tracks") or ko["flags"].get("vias")) and _point_in_polygon(wx, wy, ko["polygon"]):
+                        ko_lyrs = ko.get("layers") or ["*.Cu"]
+                        for li, lname in enumerate(astar_layers):
+                            if "*.Cu" in ko_lyrs or ("F&B.Cu" in ko_lyrs and lname in ("F.Cu", "B.Cu")) or lname in ko_lyrs:
+                                blocked[li].setdefault((gx, gy), set()).add("__KEEPOUT__")
 
     for pad in all_pads:
         px, py = float(pad["x"]), float(pad["y"])
@@ -2561,10 +2870,9 @@ def autoroute_pcb_nets(
         pnet = str(pad.get("net", ""))
         pad_layers = pad.get("layers", [])
         l_indices: list[int] = []
-        if any(l in pad_layers for l in ("*.Cu", "F.Cu")):
-            l_indices.append(0)
-        if any(l in pad_layers for l in ("*.Cu", "B.Cu")):
-            l_indices.append(1)
+        for li, lname in enumerate(astar_layers):
+            if "*.Cu" in pad_layers or lname in pad_layers:
+                l_indices.append(li)
         gx0, gx1 = x_to_gx(px - rx), x_to_gx(px + rx)
         gy0, gy1 = y_to_gy(py - ry), y_to_gy(py + ry)
         for gx in range(gx0, gx1 + 1):
@@ -2574,9 +2882,9 @@ def autoroute_pcb_nets(
 
     for seg in segments:
         layer = str(seg.get("layer", ""))
-        if layer not in ("F.Cu", "B.Cu"):
+        if layer not in astar_layers:
             continue
-        li = 0 if layer == "F.Cu" else 1
+        li = astar_layers.index(layer)
         snet = str(seg.get("net", ""))
         sx, sy = float(seg["x1"]), float(seg["y1"])
         ex, ey = float(seg["x2"]), float(seg["y2"])
@@ -2711,8 +3019,15 @@ def autoroute_pcb_nets(
             sgx, sgy = x_to_gx(float(src_pad["x"])), y_to_gy(float(src_pad["y"]))
             dgx, dgy = x_to_gx(float(dst_pad["x"])), y_to_gy(float(dst_pad["y"]))
 
-            src_layers = [0] if "F.Cu" in src_pad.get("layers", []) else ([1] if "B.Cu" in src_pad.get("layers", []) else [0, 1])
-            dst_layers = {0} if "F.Cu" in dst_pad.get("layers", []) else ({1} if "B.Cu" in dst_pad.get("layers", []) else {0, 1})
+            def _pad_layer_indices(p_obj: dict[str, Any]) -> list[int]:
+                ply = p_obj.get("layers", [])
+                if "*.Cu" in ply:
+                    return list(range(n_astar_layers))
+                idxs = [i for i, ln in enumerate(astar_layers) if ln in ply]
+                return idxs or [0]
+
+            src_layers = _pad_layer_indices(src_pad)
+            dst_layers = set(_pad_layer_indices(dst_pad))
 
             open_heap: list[tuple[float, float, int, int, int]] = []
             g_score: dict[tuple[int, int, int], float] = {}
@@ -2766,8 +3081,14 @@ def autoroute_pcb_nets(
                         continue
                     if dx != 0 and dy != 0 and (_cell_blocked(li, gx + dx, gy) or _cell_blocked(li, gx, gy + dy)):
                         continue
-                    dir_bias = 0.05 if (li == 0 and dx == 0) or (li == 1 and dy == 0) else 0.0
-                    ng = g_curr + step_cost + dir_bias
+                    prev_state = came_from.get((li, gx, gy))
+                    turn_pen = 0.0
+                    if prev_state is not None and prev_state[0] == li:
+                        pdx, pdy = gx - prev_state[1], gy - prev_state[2]
+                        if (pdx, pdy) != (dx, dy):
+                            turn_pen = 0.15
+                    dir_bias = 0.05 if (li % 2 == 0 and dx == 0) or (li % 2 == 1 and dy == 0) else 0.0
+                    ng = g_curr + step_cost + dir_bias + turn_pen
                     nstate = (li, ngx, ngy)
                     if ng < g_score.get(nstate, 1e18):
                         g_score[nstate] = ng
@@ -2775,16 +3096,18 @@ def autoroute_pcb_nets(
                         nh = math.hypot(dgx - ngx, dgy - ngy)
                         heapq.heappush(open_heap, (ng + nh, ng, li, ngx, ngy))
 
-                if allow_vias:
-                    oli = 1 - li
-                    if not _cell_blocked(0, gx, gy, via_r_cells) and not _cell_blocked(1, gx, gy, via_r_cells):
-                        ng = g_curr + 6.0
-                        vstate = (oli, gx, gy)
-                        if ng < g_score.get(vstate, 1e18):
-                            g_score[vstate] = ng
-                            came_from[vstate] = (li, gx, gy)
-                            nh = math.hypot(dgx - gx, dgy - gy)
-                            heapq.heappush(open_heap, (ng + nh, ng, oli, gx, gy))
+                if allow_vias and n_astar_layers > 1:
+                    if all(not _cell_blocked(check_li, gx, gy, via_r_cells) for check_li in range(n_astar_layers)):
+                        for oli in range(n_astar_layers):
+                            if oli == li:
+                                continue
+                            ng = g_curr + 6.0
+                            vstate = (oli, gx, gy)
+                            if ng < g_score.get(vstate, 1e18):
+                                g_score[vstate] = ng
+                                came_from[vstate] = (li, gx, gy)
+                                nh = math.hypot(dgx - gx, dgy - gy)
+                                heapq.heappush(open_heap, (ng + nh, ng, oli, gx, gy))
 
             if found_goal is None:
                 failed_connections.append(
@@ -2814,8 +3137,8 @@ def autoroute_pcb_nets(
                     for ox in range(-vr, vr + 1):
                         for oy in range(-vr, vr + 1):
                             if ox * ox + oy * oy <= vr * vr + 1:
-                                blocked[0].setdefault((pgx + ox, pgy + oy), set()).add(net_name)
-                                blocked[1].setdefault((pgx + ox, pgy + oy), set()).add(net_name)
+                                for all_li in range(n_astar_layers):
+                                    blocked[all_li].setdefault((pgx + ox, pgy + oy), set()).add(net_name)
 
             segs, vias = _simplify_grid_path(
                 grid_path,
@@ -2825,13 +3148,14 @@ def autoroute_pcb_nets(
                 net_trace_w,
                 via_size_mm,
                 via_drill_mm,
+                layers=astar_layers,
             )
             src_xy = [round(float(src_pad["x"]), 4), round(float(src_pad["y"]), 4)]
             dst_xy = [round(float(dst_pad["x"]), 4), round(float(dst_pad["y"]), 4)]
             s0_xy = [gx_to_x(grid_path[0][1]), gy_to_y(grid_path[0][2])]
             d0_xy = [gx_to_x(grid_path[-1][1]), gy_to_y(grid_path[-1][2])]
-            src_lyr_name = "F.Cu" if grid_path[0][0] == 0 else "B.Cu"
-            dst_lyr_name = "F.Cu" if grid_path[-1][0] == 0 else "B.Cu"
+            src_lyr_name = astar_layers[grid_path[0][0]]
+            dst_lyr_name = astar_layers[grid_path[-1][0]]
             src_pad_w = min(float(src_pad.get("size_x", net_trace_w)), float(src_pad.get("size_y", net_trace_w)))
             dst_pad_w = min(float(dst_pad.get("size_x", net_trace_w)), float(dst_pad.get("size_y", net_trace_w)))
             src_neck_w = round(max(0.2, min(net_trace_w, src_pad_w * 0.85)), 3) if (auto_neckdown and net_trace_w > src_pad_w * 0.9) else net_trace_w
@@ -2977,10 +3301,13 @@ def add_via_stitching(
     output_path: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Generate collision-checked GND stitching vias (`grid` or `perimeter`) or QFN/LDO `thermal_pad` via arrays."""
+    """Generate collision-checked GND stitching vias (`grid` or `perimeter`, cutout/keepout/DRU-safe) or QFN/LDO `thermal_pad` via arrays."""
     try:
+        import electrical_editor
+        import spatial_index
         from core.rule_engine import _extract_keepout_zones, _point_in_polygon
     except ImportError:
+        from . import electrical_editor, spatial_index
         from .core.rule_engine import _extract_keepout_zones, _point_in_polygon
 
     resolved, tree = pcb_inspector._parse_pcb_file(pcb_path)
@@ -2989,6 +3316,10 @@ def add_via_stitching(
     segments = pcb_inspector._extract_segments(tree, net_map)
     existing_vias = pcb_inspector._extract_vias(tree, net_map)
     keepouts = _extract_keepout_zones(tree)
+    sidx_stitch = spatial_index.BoardSpatialIndex(str(resolved))
+    all_stitch_nets = {str(p.get("net", "")) for p in all_pads if p.get("net")} | {str(s.get("net", "")) for s in segments if s.get("net")}
+    pro_stitch = electrical_editor.resolve_netclasses_from_pro(str(resolved), all_stitch_nets)
+    dru_stitch = {k: float(v.get("clearance", 0.0)) for k, v in pro_stitch.items()}
     board_bbox = pcb_inspector._extract_board_bbox(tree)
     if not board_bbox:
         return {"status": "error", "error": "Board has no Edge.Cuts outline for via stitching."}
@@ -3010,6 +3341,8 @@ def add_via_stitching(
             break
         if pad_match is None:
             return {"status": "error", "error": f"No thermal pad found for ref='{target_ref}', pad='{target_pad}'."}
+        if min(float(pad_match["size_x"]), float(pad_match["size_y"])) < via_size_mm + 0.2:
+            return {"status": "error", "error": f"Thermal pad '{pad_match['reference']}.{pad_match['pad_number']}' is smaller than via_size_mm + 0.2 mm."}
         if pad_match.get("net"):
             net = str(pad_match["net"])
         px, py = float(pad_match["x"]), float(pad_match["y"])
@@ -3049,25 +3382,35 @@ def add_via_stitching(
                     candidates.append((round(x0 + ix * step, 3), round(y0 + iy * step, 3)))
 
     def _is_clear(vx: float, vy: float) -> bool:
+        if norm_mode != "thermal_pad":
+            if not sidx_stitch.point_inside_board(vx, vy, margin_mm=max(0.8, min(edge_inset_mm, 1.2))):
+                return False
         for ko in keepouts:
-            if ko["flags"].get("vias") and _point_in_polygon(vx, vy, ko["polygon"]):
+            if (ko["flags"].get("vias") or ko["flags"].get("copperpour")) and _point_in_polygon(vx, vy, ko["polygon"]):
                 return False
         for ev in existing_vias:
-            min_d = via_r + float(ev.get("size", 0.6)) * 0.5 + clearance_mm
+            ev_net = str(ev.get("net", ""))
+            req_c = max(clearance_mm, dru_stitch.get(ev_net, 0.0) + 0.05) if ev_net != net else clearance_mm
+            min_d = via_r + float(ev.get("size", 0.6)) * 0.5 + req_c
             if math.hypot(vx - float(ev["x"]), vy - float(ev["y"])) < min_d:
                 return False
         for seg in segments:
-            if str(seg.get("net", "")) == net:
+            snet = str(seg.get("net", ""))
+            if snet == net:
                 continue
-            min_d = via_r + float(seg.get("width", 0.25)) * 0.5 + clearance_mm
+            req_c = max(clearance_mm, dru_stitch.get(snet, 0.0) + 0.05)
+            min_d = via_r + float(seg.get("width", 0.25)) * 0.5 + req_c
             if _point_to_seg_dist(vx, vy, float(seg["x1"]), float(seg["y1"]), float(seg["x2"]), float(seg["y2"])) < min_d:
                 return False
-        if norm_mode != "thermal_pad":
-            for pad in all_pads:
-                pr = max(float(pad.get("size_x", 1.0)), float(pad.get("size_y", 1.0))) * 0.5
-                min_d = via_r + pr + clearance_mm
-                if math.hypot(vx - float(pad["x"]), vy - float(pad["y"])) < min_d:
-                    return False
+        for pad in all_pads:
+            pnet = str(pad.get("net", ""))
+            if norm_mode == "thermal_pad" and pnet == net:
+                continue
+            req_c = max(clearance_mm, dru_stitch.get(pnet, 0.0) + 0.05) if pnet != net else clearance_mm
+            pr = max(float(pad.get("size_x", 1.0)), float(pad.get("size_y", 1.0))) * 0.5
+            min_d = via_r + pr + req_c
+            if math.hypot(vx - float(pad["x"]), vy - float(pad["y"])) < min_d:
+                return False
         return True
 
     vias_to_add: list[dict[str, Any]] = []
@@ -3115,12 +3458,19 @@ def route_differential_pair(
     width_mm: float = 0.20,
     gap_mm: float = 0.18,
     layer: str = "F.Cu",
+    match_length_mm: float | None = None,
+    clearance_mm: float = 0.20,
     output_path: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Route a coupled differential pair along centerline `waypoints` with exact symmetric spacing and skew report."""
+    """Route a coupled differential pair along centerline `waypoints` with optional 45-deg trombone length matching and collision check."""
     if len(waypoints) < 2:
         return {"status": "error", "error": "route_differential_pair requires at least 2 centerline waypoints."}
+
+    try:
+        import spatial_index
+    except ImportError:
+        from . import spatial_index
 
     half_pitch = (float(width_mm) + float(gap_mm)) * 0.5
     pts = [(float(w[0]), float(w[1])) for w in waypoints]
@@ -3157,17 +3507,83 @@ def route_differential_pair(
                 out.append((round(pts[i][0] + sign * scale * bx, 4), round(pts[i][1] + sign * scale * by, 4)))
         return out
 
+    def _poly_len(poly: list[tuple[float, float]]) -> float:
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(poly, poly[1:]))
+
+    def _add_trombone(poly: list[tuple[float, float]], delta_mm: float, sign: float) -> list[tuple[float, float]]:
+        """Insert a 45-degree trombone bump on the longest segment to add `delta_mm` length."""
+        if delta_mm <= 0.05 or len(poly) < 2:
+            return poly
+        best_i = max(range(len(poly) - 1), key=lambda i: math.hypot(poly[i + 1][0] - poly[i][0], poly[i + 1][1] - poly[i][1]))
+        ax, ay = poly[best_i]
+        bx, by = poly[best_i + 1]
+        L = math.hypot(bx - ax, by - ay)
+        if L < 2.0:
+            return poly
+        ux, uy = (bx - ax) / L, (by - ay) / L
+        nx, ny = -uy * sign, ux * sign
+        # Exact 45-deg trapezoidal bump (chamfer == h) adds 2*h*(sqrt(2)-1) length
+        h = min(delta_mm / (2.0 * (math.sqrt(2.0) - 1.0)), L * 0.35)
+        chamfer = h
+        flat = max(0.3, min(L * 0.25, L - 2.0 * chamfer - 0.4))
+        if h <= 0.02 or 2.0 * chamfer + flat >= L - 0.2:
+            return poly
+        mid = L * 0.5
+        s0 = mid - flat * 0.5 - chamfer
+        s1 = mid - flat * 0.5
+        s2 = mid + flat * 0.5
+        s3 = mid + flat * 0.5 + chamfer
+        bump = [
+            (round(ax + ux * s0, 4), round(ay + uy * s0, 4)),
+            (round(ax + ux * s1 + nx * h, 4), round(ay + uy * s1 + ny * h, 4)),
+            (round(ax + ux * s2 + nx * h, 4), round(ay + uy * s2 + ny * h, 4)),
+            (round(ax + ux * s3, 4), round(ay + uy * s3, 4)),
+        ]
+        return poly[: best_i + 1] + bump + poly[best_i + 1 :]
+
     p_pts = _offset_poly(+1.0)
     n_pts = _offset_poly(-1.0)
+    len_p = _poly_len(p_pts)
+    len_n = _poly_len(n_pts)
+
+    # Equalize intra-pair skew automatically when `match_length_mm` is set (or equalize shorter leg to longer leg)
+    if match_length_mm is not None:
+        target_len = max(float(match_length_mm), len_p, len_n)
+        if target_len - len_p > 0.05:
+            p_pts = _add_trombone(p_pts, target_len - len_p, +1.0)
+        if target_len - len_n > 0.05:
+            n_pts = _add_trombone(n_pts, target_len - len_n, -1.0)
+        len_p, len_n = _poly_len(p_pts), _poly_len(n_pts)
+
+    # Collision check via BoardSpatialIndex
+    collisions: list[dict[str, Any]] = []
+    try:
+        sidx = spatial_index.BoardSpatialIndex(pcb_path)
+        for net_cur, poly_cur in ((net_p, p_pts), (net_n, n_pts)):
+            for (x1, y1), (x2, y2) in zip(poly_cur, poly_cur[1:]):
+                for frac in (0.2, 0.5, 0.8):
+                    sx_c = x1 + (x2 - x1) * frac
+                    sy_c = y1 + (y2 - y1) * frac
+                    if not sidx.point_inside_board(sx_c, sy_c, margin_mm=width_mm * 0.5 + 0.2):
+                        collisions.append({"net": net_cur, "kind": "outside_board_or_cutout", "at": [round(sx_c, 3), round(sy_c, 3)]})
+                        break
+                    obs = sidx.nearest_obstacles(sx_c, sy_c, layer=layer, exclude_net=net_cur, radius_mm=width_mm * 0.5 + clearance_mm, limit=2)
+                    hit_obs = False
+                    for ob in obs:
+                        if ob.get("net") in (net_p, net_n):
+                            continue
+                        if ob["dist_mm"] < width_mm * 0.5 + clearance_mm:
+                            collisions.append({"net": net_cur, "obstacle": ob})
+                            hit_obs = True
+                    if hit_obs:
+                        break
+    except Exception:
+        pass
 
     segs: list[dict[str, Any]] = []
-    len_p = 0.0
-    len_n = 0.0
     for (x1, y1), (x2, y2) in zip(p_pts, p_pts[1:]):
-        len_p += math.hypot(x2 - x1, y2 - y1)
         segs.append({"start": [x1, y1], "end": [x2, y2], "width": width_mm, "layer": layer, "net": net_p})
     for (x1, y1), (x2, y2) in zip(n_pts, n_pts[1:]):
-        len_n += math.hypot(x2 - x1, y2 - y1)
         segs.append({"start": [x1, y1], "end": [x2, y2], "width": width_mm, "layer": layer, "net": net_n})
 
     res = edit_pcb_traces(
@@ -3183,4 +3599,5 @@ def route_differential_pair(
     res["skew_mm"] = round(abs(len_p - len_n), 3)
     res["width_mm"] = width_mm
     res["gap_mm"] = gap_mm
+    res["collision_warnings"] = collisions[:10]
     return res

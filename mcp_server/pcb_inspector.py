@@ -74,17 +74,24 @@ def check_kicad_lock_files(target_path: str) -> dict[str, Any]:
     scan_dir = resolved if is_dir_target else resolved.parent
 
     target_lock_names: set[str] = set()
+    pro_lock_name: str | None = None
     if not is_dir_target:
         target_lock_names = {
             f"~{resolved.name}.lck",
             f"{resolved.name}.lck",
-            f"~{resolved.stem}.kicad_pro.lck",
         }
+        if resolved.suffix.lower() == ".kicad_pro":
+            target_lock_names.add(f"~{resolved.stem}.kicad_pro.lck")
+        else:
+            pro_lock_name = f"~{resolved.stem}.kicad_pro.lck"
         if os.name == "nt":
             target_lock_names = {name.lower() for name in target_lock_names}
+            if pro_lock_name is not None:
+                pro_lock_name = pro_lock_name.lower()
 
     lock_entries: list[dict[str, Any]] = []
     target_locked = False
+    project_manager_open = False
 
     if scan_dir.is_dir():
         candidates = sorted(
@@ -103,18 +110,27 @@ def check_kicad_lock_files(target_path: str) -> dict[str, Any]:
                     "holder": _read_lock_holder(entry),
                 }
             )
+            cmp_name = entry.name.lower() if os.name == "nt" else entry.name
+            is_pro_lock = entry.name.lower().startswith("~") and entry.name.lower().endswith(".kicad_pro.lck")
             if not is_dir_target:
-                cmp_name = entry.name.lower() if os.name == "nt" else entry.name
                 if cmp_name in target_lock_names:
                     target_locked = True
-
-    if is_dir_target:
-        target_locked = len(lock_entries) > 0
+                elif is_pro_lock and resolved.suffix.lower() != ".kicad_pro":
+                    project_manager_open = True
+            else:
+                if is_pro_lock:
+                    project_manager_open = True
+                else:
+                    target_locked = True
 
     warning = (
-        f"KiCad GUI lock detected ({len(lock_entries)} .lck file(s)): concurrent edits on disk may conflict with an open KiCad window."
-        if lock_entries
-        else None
+        f"KiCad GUI lock detected on target file ({resolved.name}): concurrent edits on disk may conflict with an open KiCad editor."
+        if target_locked
+        else (
+            "KiCad project manager is open (~.kicad_pro.lck), but target file itself is not locked."
+            if project_manager_open
+            else None
+        )
     )
 
     return {
@@ -122,6 +138,7 @@ def check_kicad_lock_files(target_path: str) -> dict[str, Any]:
         "target_path": str(resolved),
         "locked": len(lock_entries) > 0,
         "target_locked": target_locked,
+        "project_manager_open": project_manager_open,
         "lock_count": len(lock_entries),
         "lock_files": lock_entries,
         "warning": warning,

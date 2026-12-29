@@ -104,13 +104,25 @@ def export_specctra_dsn(
     net_widths: dict[str, float] | None = None,
     min_width_mm: float = 0.20,
     route_power_planes: bool = False,
+    route_layers: list[str] | None = None,
+    exclude_nets: set[str] | list[str] | None = None,
+    protect_unassigned_pins: bool = True,
 ) -> dict[str, Any]:
-    """Export a `.kicad_pcb` board directly to a Specctra `.dsn` file in pure Python without `pcbnew`."""
+    """Export a `.kicad_pcb` board to Specctra `.dsn` with exact polygon outlines, cutouts, keepouts, `.kicad_dru` rules, 1-pin pin obstacles, and `route_layers`."""
+    try:
+        import spatial_index
+        from core.rule_engine import _extract_keepout_zones
+    except ImportError:
+        from . import spatial_index
+        from .core.rule_engine import _extract_keepout_zones
+
     resolved_pcb, tree = pcb_inspector._parse_pcb_file(str(pcb_path))
     net_map = pcb_inspector._extract_net_map(tree)
     footprints, all_pads = pcb_inspector._parse_footprints_and_pads(tree, net_map)
     segments = pcb_inspector._extract_segments(tree, net_map)
     vias = pcb_inspector._extract_vias(tree, net_map)
+    outer_poly, cutouts = spatial_index.extract_board_polygons(tree)
+    keepout_zones = _extract_keepout_zones(tree)
     bbox = pcb_inspector._extract_board_bbox(tree)
     if bbox is None:
         if all_pads:
@@ -153,6 +165,8 @@ def export_specctra_dsn(
     image_blocks: list[str] = []
     place_blocks: list[str] = []
     net_pins: dict[str, list[str]] = {}
+    all_exported_pins: list[str] = []
+    excluded_net_set: set[str] = {str(n).strip() for n in (exclude_nets or []) if str(n).strip()}
 
     for fp in footprints:
         ref = str(fp["reference"])
@@ -205,9 +219,11 @@ def export_specctra_dsn(
             pin_lines.append(
                 f"      (pin {_dsn_quote(ps_key)} {_dsn_quote(pin_id)} {to_um(rel_x)} {to_um(rel_y)})"
             )
+            pin_tok = f"{_dsn_quote(ref)}-{_dsn_quote(pin_id)}"
+            all_exported_pins.append(pin_tok)
             pnet = str(pad.get("net", "")).strip()
-            if pnet and not pnet.startswith("unconnected-"):
-                net_pins.setdefault(pnet, []).append(f"{_dsn_quote(ref)}-{_dsn_quote(pin_id)}")
+            if pnet and not pnet.startswith("unconnected-") and pnet not in excluded_net_set:
+                net_pins.setdefault(pnet, []).append(pin_tok)
 
         image_blocks.append(
             f"    (image {_dsn_quote(img_name)}\n" + "\n".join(pin_lines) + "\n    )"
@@ -229,16 +245,20 @@ def export_specctra_dsn(
     net_blocks: list[str] = []
     default_nets: list[str] = []
     custom_class_blocks: list[str] = []
+    routed_pin_tokens: set[str] = set()
 
     for idx_n, (net_name, pins) in enumerate(sorted(net_pins.items())):
         if len(pins) < 2:
             continue
+        routed_pin_tokens.update(pins)
         qnet = _dsn_quote(net_name)
         net_blocks.append(f"    (net {qnet}\n      (pins {' '.join(pins)})\n    )")
 
         pro_entry = pro_rules.get(net_name, {})
         req_w = float((net_widths or {}).get(net_name, pro_entry.get("track_width", def_w_mm)))
         req_clr = float(pro_entry.get("clearance", def_clr_mm))
+        if req_clr > def_clr_mm + 0.01:
+            req_clr = round(req_clr + 0.02, 4)  # +20um safety margin for HV/custom DRU classes
         if net_name in entry_caps and req_w > entry_caps[net_name]:
             req_w = entry_caps[net_name]
         req_w = max(float(min_width_mm), req_w)
@@ -256,11 +276,32 @@ def export_specctra_dsn(
         else:
             default_nets.append(qnet)
 
+    # Wrap all unassigned / NC / mechanical / plane-excluded pins into 1-pin obstacle nets
+    obstacle_net_names: list[str] = []
+    if protect_unassigned_pins:
+        obs_pins = [pt for pt in all_exported_pins if pt not in routed_pin_tokens]
+        for k_obs, pin_tok in enumerate(obs_pins):
+            oname = f"__OBS_{k_obs}"
+            qobs = _dsn_quote(oname)
+            obstacle_net_names.append(qobs)
+            net_blocks.append(f"    (net {qobs}\n      (pins {pin_tok})\n    )")
+        if obstacle_net_names:
+            obs_clr = max(def_clr_mm, 0.22)
+            custom_class_blocks.append(
+                f"    (class Plane_Obstacles {' '.join(obstacle_net_names)}\n"
+                f"      (circuit (use_via {_dsn_quote(via_ps_name)}))\n"
+                f"      (rule\n"
+                f"        (width {to_um(def_w_mm)})\n"
+                f"        (clearance {to_um(obs_clr)})\n"
+                f"      )\n"
+                f"    )"
+            )
+
     wiring_lines: list[str] = []
     for seg in segments:
         snet = str(seg.get("net", "")).strip()
         slyr = str(seg.get("layer", "F.Cu"))
-        if not snet or slyr not in copper_layers:
+        if not snet or slyr not in copper_layers or snet in excluded_net_set:
             continue
         sw = max(float(min_width_mm), float(seg.get("width", def_w_mm)))
         wiring_lines.append(
@@ -270,17 +311,87 @@ def export_specctra_dsn(
         )
     for via in vias:
         vnet = str(via.get("net", "")).strip()
-        if not vnet:
+        if not vnet or vnet in excluded_net_set:
             continue
         wiring_lines.append(
             f"    (via {_dsn_quote(via_ps_name)} {to_um(via['x'])} {to_um(-float(via['y']))} "
             f"(net {_dsn_quote(vnet)}) (type protect))"
         )
 
+    allowed_route_layers: set[str] | None = (
+        {str(lyr) for lyr in route_layers} if route_layers else None
+    )
+
+    def _layer_dsn_type(cl: str, ltype: str) -> str:
+        if allowed_route_layers is not None:
+            return "signal" if cl in allowed_route_layers else "power"
+        if ltype == "power" and not route_power_planes and cl not in ("F.Cu", "B.Cu"):
+            return "power"
+        return "signal"
+
     layer_lines = "\n".join(
-        f"    (layer {_dsn_quote(cl)} (type {'power' if (ltype == 'power' and not route_power_planes and cl not in ('F.Cu', 'B.Cu')) else 'signal'}) (property (index {i})))"
+        f"    (layer {_dsn_quote(cl)} (type {_layer_dsn_type(cl, ltype)}) (property (index {i})))"
         for i, (cl, ltype) in enumerate(copper_layers_typed)
     )
+
+    # Outer polygon boundary (single Specctra boundary) + internal cutouts as CCW all-layer keepouts
+    def _ensure_ccw_yup(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        # Convert KiCad Y-down `(x, y)` to Specctra Y-up `(x, -y)` and enforce CCW winding (signed area > 0)
+        yup = [(float(x), -float(y)) for x, y in pts]
+        if len(yup) >= 3:
+            area2 = sum(
+                yup[i][0] * yup[(i + 1) % len(yup)][1] - yup[(i + 1) % len(yup)][0] * yup[i][1]
+                for i in range(len(yup))
+            )
+            if area2 < 0.0:
+                yup.reverse()
+        return yup
+
+    def _poly_coords(pts: list[tuple[float, float]], close_loop: bool = True) -> str:
+        yup = _ensure_ccw_yup(pts)
+        if close_loop and yup and (abs(yup[0][0] - yup[-1][0]) > 1e-4 or abs(yup[0][1] - yup[-1][1]) > 1e-4):
+            yup.append(yup[0])
+        return " ".join(f"{to_um(x)} {to_um(y)}" for x, y in yup)
+
+    boundary_blocks: list[str] = []
+    if outer_poly and len(outer_poly) >= 3:
+        boundary_blocks.append(f"    (boundary\n      (path pcb 0 {_poly_coords(outer_poly, close_loop=True)})\n    )")
+    else:
+        rect_pts = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)]
+        boundary_blocks.append(
+            f"    (boundary\n      (path pcb 0 {_poly_coords(rect_pts, close_loop=True)})\n    )"
+        )
+    keepout_blocks: list[str] = []
+    for c_idx, cut in enumerate(cutouts):
+        if len(cut) >= 3:
+            coords = _poly_coords(cut, close_loop=False)
+            keepout_blocks.append(f'    (keepout "cutout_{c_idx}" (polygon signal 0 {coords}))')
+
+    for k_idx, ko in enumerate(keepout_zones):
+        poly = ko.get("polygon") or []
+        if len(poly) < 3:
+            continue
+        flags = ko.get("flags") or {}
+        if not (flags.get("tracks") or flags.get("vias") or flags.get("copperpour")):
+            continue
+        k_tag = "keepout"
+        if flags.get("vias") and not flags.get("tracks"):
+            k_tag = "via_keepout"
+        elif flags.get("tracks") and not flags.get("vias"):
+            k_tag = "wire_keepout"
+        ko_lyrs = ko.get("layers") or ["*.Cu"]
+        matched_cu: list[str] = []
+        for cl in copper_layers:
+            if "*.Cu" in ko_lyrs or ("F&B.Cu" in ko_lyrs and cl in ("F.Cu", "B.Cu")) or cl in ko_lyrs:
+                matched_cu.append(cl)
+        coords = _poly_coords(poly, close_loop=False)
+        kname = str(ko.get("name") or f"keepout_{k_idx}")
+        if set(matched_cu) == set(copper_layers):
+            keepout_blocks.append(f"    ({k_tag} {_dsn_quote(kname)} (polygon signal 0 {coords}))")
+        else:
+            for cl in matched_cu:
+                keepout_blocks.append(f"    ({k_tag} {_dsn_quote(f'{kname}_{cl}')} (polygon {_dsn_quote(cl)} 0 {coords}))")
+
     default_cls_str = (
         f"    (class kicad_default {' '.join(default_nets)}\n"
         f"      (circuit (use_via {_dsn_quote(via_ps_name)}))\n"
@@ -303,16 +414,14 @@ def export_specctra_dsn(
         f"  (unit um)\n"
         f"  (structure\n"
         f"{layer_lines}\n"
-        f"    (boundary\n"
-        f"      (path pcb 0 {to_um(bx0)} {to_um(-by0)} {to_um(bx1)} {to_um(-by0)} "
-        f"{to_um(bx1)} {to_um(-by1)} {to_um(bx0)} {to_um(-by1)} {to_um(bx0)} {to_um(-by0)})\n"
-        f"    )\n"
-        f"    (via {_dsn_quote(via_ps_name)})\n"
+        + "\n".join(boundary_blocks)
+        + f"\n    (via {_dsn_quote(via_ps_name)})\n"
         f"    (rule\n"
         f"      (width {to_um(def_w_mm)})\n"
         f"      (clearance {to_um(def_clr_mm)})\n"
         f"    )\n"
-        f"  )\n"
+        + ("\n".join(keepout_blocks) + "\n" if keepout_blocks else "")
+        + f"  )\n"
         f"  (placement\n"
         + "\n".join(place_blocks)
         + "\n  )\n"
@@ -338,7 +447,10 @@ def export_specctra_dsn(
         "status": "ok",
         "dsn_path": str(out),
         "copper_layers": copper_layers,
-        "net_count": len(net_blocks),
+        "net_count": len(net_pins),
+        "obstacle_pin_count": len(obstacle_net_names),
+        "cutout_count": len(cutouts),
+        "keepout_count": len(keepout_zones),
         "capped_nets": {k: v for k, v in entry_caps.items() if k in (net_widths or pro_rules)},
     }
 
