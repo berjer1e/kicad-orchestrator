@@ -250,6 +250,15 @@ def resolve_collisions(
         b["min_x"], b["max_x"] = nx1, nx1 + w
         b["min_y"], b["max_y"] = ny1, ny1 + h
 
+    _, _tree_rc = pcb_inspector._parse_pcb_file(pcb_path)
+    _nmap_rc = pcb_inspector._extract_net_map(_tree_rc)
+    _, _pads_rc = pcb_inspector._parse_footprints_and_pads(_tree_rc, _nmap_rc)
+    tht_refs_rc: set[str] = {
+        str(p["reference"])
+        for p in _pads_rc
+        if "*.Cu" in (p.get("layers") or []) or str(p.get("pad_type", "")) in ("thru_hole", "np_thru_hole")
+    }
+
     iterations_run = 0
     for it in range(max(1, int(max_iterations))):
         iterations_run = it + 1
@@ -258,7 +267,7 @@ def resolve_collisions(
             ra = refs[i]
             for j in range(i + 1, len(refs)):
                 rb = refs[j]
-                if layers[ra] != layers[rb]:
+                if layers[ra] != layers[rb] and (ra not in tht_refs_rc) and (rb not in tht_refs_rc):
                     continue
                 mtv = _bbox_overlap_mtv(boxes[ra], boxes[rb], clearance=min_clearance_mm)
                 if mtv is None:
@@ -357,6 +366,17 @@ def optimize_orientations(
     placements: dict[str, dict[str, Any]] = {}
     total_saved_mm = 0.0
 
+    tht_refs_opt: set[str] = {
+        str(p["reference"])
+        for p in all_pads
+        if "*.Cu" in (p.get("layers") or []) or str(p.get("pad_type", "")) in ("thru_hole", "np_thru_hole")
+    }
+    try:
+        import spatial_index as _sp_opt
+    except ImportError:
+        from . import spatial_index as _sp_opt
+    sidx_opt = _sp_opt.BoardSpatialIndex(pcb_path)
+
     for fp in layout.get("footprints", []):
         ref = str(fp.get("reference", ""))
         if not ref or ref in pinned:
@@ -375,16 +395,14 @@ def optimize_orientations(
         def _rot_is_collision_free(delta_deg: float) -> bool:
             hw, hh = (half_h, half_w) if int(round(delta_deg)) in (90, 270) else (half_w, half_h)
             cand = {"min_x": cx - hw, "max_x": cx + hw, "min_y": cy - hh, "max_y": cy + hh}
-            if board_bbox:
-                if (
-                    cand["min_x"] < board_bbox["min_x"] + 0.3
-                    or cand["max_x"] > board_bbox["max_x"] - 0.3
-                    or cand["min_y"] < board_bbox["min_y"] + 0.3
-                    or cand["max_y"] > board_bbox["max_y"] - 0.3
-                ):
+            for px_c, py_c in ((cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)):
+                if not sidx_opt.point_inside_board(px_c, py_c, margin_mm=0.3):
                     return False
+            is_tht_self = ref in tht_refs_opt
             for oref, (olyr, obox) in all_boxes.items():
-                if oref == ref or olyr != fp_layer:
+                if oref == ref:
+                    continue
+                if olyr != fp_layer and (not is_tht_self) and (oref not in tht_refs_opt):
                     continue
                 if _bbox_overlap_mtv(obox, cand, clearance=0.25) is not None:
                     return False
@@ -471,8 +489,10 @@ def auto_place_pcb(
         dry_run=dry_run,
         output_path=output_path,
     )
-    if not dry_run and edge_res.get("edit_result", {}).get("output_path"):
-        working = str(edge_res["edit_result"]["output_path"])
+    if not dry_run:
+        er_path = (edge_res.get("edit_result") or {}).get("saved_path") or (edge_res.get("edit_result") or {}).get("output_path")
+        if er_path:
+            working = str(er_path)
 
     orient_res = optimize_orientations(
         pcb_path=working,
@@ -481,8 +501,10 @@ def auto_place_pcb(
         dry_run=dry_run,
         output_path=output_path,
     )
-    if not dry_run and orient_res.get("edit_result", {}).get("output_path"):
-        working = str(orient_res["edit_result"]["output_path"])
+    if not dry_run:
+        or_path = (orient_res.get("edit_result") or {}).get("saved_path") or (orient_res.get("edit_result") or {}).get("output_path")
+        if or_path:
+            working = str(or_path)
 
     coll_res = resolve_collisions(
         pcb_path=working,
@@ -655,28 +677,47 @@ def place_relative(
             return (ax - a_hw - t_hw - d, ay)
         return (ax + a_hw + t_hw + d, ay)
 
+    _, _tree_pr = pcb_inspector._parse_pcb_file(pcb_path)
+    _nmap_pr = pcb_inspector._extract_net_map(_tree_pr)
+    _, _pads_pr = pcb_inspector._parse_footprints_and_pads(_tree_pr, _nmap_pr)
+    tht_refs_pr: set[str] = {
+        str(p["reference"])
+        for p in _pads_pr
+        if "*.Cu" in (p.get("layers") or []) or str(p.get("pad_type", "")) in ("thru_hole", "np_thru_hole")
+    }
+    t_is_tht = ref in tht_refs_pr
+
     other_boxes = [
         (str(fp["reference"]), str(fp.get("layer", "F.Cu")), fp["bbox"])
         for fp in layout.get("footprints", [])
         if str(fp.get("reference", "")) != ref and fp.get("bbox")
     ]
 
+    try:
+        import spatial_index as _sp_pr
+    except ImportError:
+        from . import spatial_index as _sp_pr
+    sidx_pr = _sp_pr.BoardSpatialIndex(pcb_path)
+
     def _cand_clear(cx: float, cy: float, hw: float, hh: float) -> bool:
         cand = {"min_x": cx - hw, "max_x": cx + hw, "min_y": cy - hh, "max_y": cy + hh}
-        if board_bbox:
-            if (
-                cand["min_x"] < float(board_bbox["min_x"]) + 0.3
-                or cand["max_x"] > float(board_bbox["max_x"]) - 0.3
-                or cand["min_y"] < float(board_bbox["min_y"]) + 0.3
-                or cand["max_y"] > float(board_bbox["max_y"]) - 0.3
-            ):
+        for px_c, py_c in ((cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)):
+            if not sidx_pr.point_inside_board(px_c, py_c, margin_mm=0.3):
                 return False
-        for _oref, olyr, obox in other_boxes:
-            if olyr != t_layer:
+        for oref, olyr, obox in other_boxes:
+            if olyr != t_layer and (not t_is_tht) and (oref not in tht_refs_pr):
                 continue
             if _bbox_overlap_mtv(obox, cand, clearance=min_clearance_mm) is not None:
                 return False
         return True
+
+    def _dims_for_side(s_name: str) -> tuple[float, float]:
+        if align_rotation:
+            if s_name in ("north", "south") and t_hh > t_hw:
+                return t_hh, t_hw
+            if s_name in ("east", "west") and t_hw > t_hh:
+                return t_hh, t_hw
+        return t_hw, t_hh
 
     norm_side = side.strip().lower()
     if norm_side in ("north", "top"):
@@ -700,8 +741,9 @@ def place_relative(
     chosen: tuple[float, float, str] | None = None
     for extra in (0.0, 0.8, 1.8, 3.0):
         for s in sides_order:
+            eff_hw, eff_hh = _dims_for_side(s)
             cx, cy = _side_candidate(s, extra)
-            if _cand_clear(cx, cy, t_hw, t_hh):
+            if _cand_clear(cx, cy, eff_hw, eff_hh):
                 chosen = (round(cx, 3), round(cy, 3), s)
                 break
         if chosen is not None:
@@ -749,10 +791,58 @@ def place_cluster(
     dry_run: bool = False,
     output_path: str | None = None,
 ) -> dict[str, Any]:
-    """Pack a functional group of components (`power`, `mcu`, `analog`, `rf`) into a compact non-overlapping cluster."""
+    """Pack a functional group of components into a compact cluster avoiding existing parts (cross-layer THT), cutouts, and keepouts."""
+    try:
+        import spatial_index
+        from core.rule_engine import _extract_keepout_zones, _point_in_polygon
+    except ImportError:
+        from . import spatial_index
+        from .core.rule_engine import _extract_keepout_zones, _point_in_polygon
+
     layout = pcb_inspector.inspect_pcb_layout(pcb_path, compact=False)
     fp_by_ref = {str(fp["reference"]): fp for fp in layout.get("footprints", []) if fp.get("reference")}
     board_bbox = layout.get("board_bbox")
+    sidx_cl = spatial_index.BoardSpatialIndex(pcb_path)
+    keepouts_cl = _extract_keepout_zones(sidx_cl.tree)
+    tht_refs_cl: set[str] = {
+        str(p["reference"])
+        for p in sidx_cl.pads
+        if "*.Cu" in (p.get("layers") or []) or str(p.get("pad_type", "")) in ("thru_hole", "np_thru_hole")
+    }
+    cluster_set = {str(r) for r in refs}
+    fixed_obstacles: list[tuple[str, str, dict[str, float]]] = [
+        (str(fp["reference"]), str(fp.get("layer", "F.Cu")), fp["bbox"])
+        for fp in layout.get("footprints", [])
+        if str(fp.get("reference", "")) not in cluster_set and fp.get("bbox")
+    ]
+    placed_boxes: list[tuple[str, str, dict[str, float]]] = []
+
+    def _slot_clear(cx: float, cy: float, w: float, h: float, ref_name: str, target_lyr: str) -> bool:
+        hw, hh = w * 0.5, h * 0.5
+        cand = {"min_x": cx - hw, "max_x": cx + hw, "min_y": cy - hh, "max_y": cy + hh}
+        if not sidx_cl.point_inside_board(cx, cy, margin_mm=0.4):
+            return False
+        for px, py in ((cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)):
+            if not sidx_cl.point_inside_board(px, py, margin_mm=0.2):
+                return False
+        for ko in keepouts_cl:
+            if not ko["flags"].get("footprints"):
+                continue
+            k_lyrs = ko.get("layers") or []
+            if k_lyrs and "*.Cu" not in k_lyrs and target_lyr not in k_lyrs and not ("F&B.Cu" in k_lyrs and target_lyr in ("F.Cu", "B.Cu")):
+                continue
+            if any(
+                _point_in_polygon(px, py, ko["polygon"])
+                for px, py in ((cx, cy), (cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh))
+            ):
+                return False
+        is_tht = ref_name in tht_refs_cl
+        for oref, olyr, obox in fixed_obstacles + placed_boxes:
+            if olyr != target_lyr and (not is_tht) and (oref not in tht_refs_cl):
+                continue
+            if _bbox_overlap_mtv(obox, cand, clearance=max(0.3, float(spacing_mm) * 0.5)) is not None:
+                return False
+        return True
 
     placements: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
@@ -760,6 +850,7 @@ def place_cluster(
     cur_y = float(origin_y)
     row_h = 0.0
     max_x_limit = float(origin_x) + max(5.0, float(max_width_mm))
+    max_y_limit = float(board_bbox["max_y"]) - 1.0 if board_bbox else float(origin_y) + 120.0
     if board_bbox:
         max_x_limit = min(max_x_limit, float(board_bbox["max_x"]) - 1.0)
 
@@ -770,18 +861,41 @@ def place_cluster(
         box = fp_by_ref[ref]["bbox"]
         w = max(1.0, float(box["max_x"]) - float(box["min_x"]))
         h = max(1.0, float(box["max_y"]) - float(box["min_y"]))
-        if cur_x > float(origin_x) and cur_x + w > max_x_limit:
-            cur_x = float(origin_x)
-            cur_y += row_h + float(spacing_mm)
-            row_h = 0.0
-        cx = round(cur_x + w * 0.5, 3)
-        cy = round(cur_y + h * 0.5, 3)
+        target_lyr = str(layer) if layer else str(fp_by_ref[ref].get("layer", "F.Cu"))
+
+        # Advance across rows/columns until slot clears fixed parts, THTs, cutouts, and keepouts
+        chosen_xy: tuple[float, float] | None = None
+        tx, ty, rh = cur_x, cur_y, row_h
+        for _ in range(120):
+            if tx > float(origin_x) and tx + w > max_x_limit:
+                tx = float(origin_x)
+                ty += max(rh, h) + float(spacing_mm)
+                rh = 0.0
+            if ty + h > max_y_limit:
+                break
+            cx_c, cy_c = round(tx + w * 0.5, 3), round(ty + h * 0.5, 3)
+            if _slot_clear(cx_c, cy_c, w, h, ref, target_lyr):
+                chosen_xy = (cx_c, cy_c)
+                cur_x = tx + w + float(spacing_mm)
+                cur_y = ty
+                row_h = max(rh, h)
+                break
+            tx += max(2.0, float(spacing_mm))
+        if chosen_xy is None:
+            if cur_x > float(origin_x) and cur_x + w > max_x_limit:
+                cur_x = float(origin_x)
+                cur_y += row_h + float(spacing_mm)
+                row_h = 0.0
+            chosen_xy = (round(cur_x + w * 0.5, 3), round(cur_y + h * 0.5, 3))
+            cur_x += w + float(spacing_mm)
+            row_h = max(row_h, h)
+
+        cx, cy = chosen_xy
         entry: dict[str, Any] = {"x": cx, "y": cy, "anchor": "center"}
         if layer:
             entry["layer"] = layer
         placements[ref] = entry
-        cur_x += w + float(spacing_mm)
-        row_h = max(row_h, h)
+        placed_boxes.append((ref, target_lyr, {"min_x": cx - w * 0.5, "max_x": cx + w * 0.5, "min_y": cy - h * 0.5, "max_y": cy + h * 0.5}))
 
     if not placements:
         return {"status": "error", "error": f"No matching references found for cluster: {missing}"}

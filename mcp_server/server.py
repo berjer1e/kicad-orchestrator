@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 import json
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Annotated, Any, Callable, TypedDict
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 if str(_PACKAGE_DIR) not in sys.path:
@@ -38,6 +41,7 @@ import placement_solver
 import project_generator
 import schematic_generator
 import spice_simulator
+import trajectory_logger
 import visual_crop
 
 DEFAULT_SCHEMA_DIR: Path = (
@@ -54,6 +58,79 @@ def _get_cli() -> KiCadCLI:
     if _cli is None:
         _cli = KiCadCLI()
     return _cli
+
+
+_READ_ONLY_ACTIONS: frozenset[str] = frozenset({
+    "read", "inspect", "get", "list", "footprint_info",
+    "inspect_footprints", "footprints_info", "list_snapshots", "check", "parse_bom",
+})
+
+
+import threading
+
+_TRAJ_LOCAL = threading.local()
+
+
+def _track_trajectory(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Opt-in RL trajectory logger decorator for mutating MCP tools (`KICAD_MCP_TRAJECTORY_LOG=1`)."""
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            if not trajectory_logger.is_trajectory_recording_enabled():
+                return fn(*args, **kwargs)
+            if getattr(_TRAJ_LOCAL, "active", False):
+                return fn(*args, **kwargs)
+            bound = sig.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            call_args = dict(bound.arguments)
+            act = str(call_args.get("action", "")).strip().lower()
+            if call_args.get("dry_run") or act in _READ_ONLY_ACTIONS:
+                return fn(*args, **kwargs)
+
+            _TRAJ_LOCAL.active = True
+            try:
+                include_drc = trajectory_logger.is_trajectory_drc_enabled()
+                cli = None
+                if include_drc:
+                    try:
+                        cli = _get_cli()
+                    except Exception:
+                        cli = None
+                pcb_before, proj_before = trajectory_logger.resolve_pcb_and_project_dir(call_args)
+                m_before = (
+                    trajectory_logger.collect_compact_pcb_metrics(pcb_before, include_drc=include_drc, cli=cli)
+                    if pcb_before
+                    else None
+                )
+                result = fn(*args, **kwargs)
+                pcb_after, proj_after = trajectory_logger.resolve_pcb_and_project_dir(call_args, result)
+                proj_dir = proj_after or proj_before
+                m_after = (
+                    trajectory_logger.collect_compact_pcb_metrics(pcb_after, include_drc=include_drc, cli=cli)
+                    if pcb_after
+                    else None
+                )
+                if proj_dir is not None:
+                    try:
+                        trajectory_logger.append_trajectory_record(
+                            project_dir=proj_dir,
+                            tool_name=tool_name,
+                            args=call_args,
+                            result=result,
+                            metrics_before=m_before,
+                            metrics_after=m_after,
+                            session_id=trajectory_logger.default_trajectory_session_id(),
+                        )
+                    except Exception:
+                        pass
+                return result
+            finally:
+                _TRAJ_LOCAL.active = False
+
+        return _wrapped
+    return _decorator
 
 
 def _call_generator(func_name: str, *args: Any, **kwargs: Any) -> Any:
@@ -304,6 +381,7 @@ def module(
 
 
 @mcp.tool()
+@_track_trajectory("schematic")
 def schematic(
     action: str = "read",
     sch_path: str = "",
@@ -318,9 +396,10 @@ def schematic(
     pins: list[Any] | None = None,
     sheet_name: str = "",
     sheet_file: str = "",
+    edits: dict[str, Any] | None = None,
     compact: bool = True,
 ) -> dict[str, Any]:
-    """Full CRUD for KiCad 10 `.kicad_sch`: `read`, `create`, `append`, `remove`, `add_power` (GND/+3V3/PWR_FLAG), `add_no_connect`, `add_subsheet`."""
+    """Full CRUD for KiCad 10 `.kicad_sch`: `read` (recursive subsheets), `create`, `append` (supports wiring to existing symbols), `edit` (`update_properties`, `relabel_pins`, `add_pins_connections`), `remove` (cleans dangling wires/labels), `add_power`, `add_no_connect`, `add_subsheet`."""
     act = action.strip().lower()
     target = sch_path or output_path
     if act in ("read", "inspect", "get"):
@@ -333,6 +412,12 @@ def schematic(
             nets=nets or [],
             title=title,
             append=False,
+        )
+    if act == "edit":
+        return schematic_generator.edit_schematic(
+            sch_path=target,
+            edits=edits or {},
+            output_path=output_path or None,
         )
     if act in ("append", "add", "update"):
         return schematic_generator.create_schematic(
@@ -374,11 +459,12 @@ def schematic(
         )
     return {
         "status": "error",
-        "error": f"Unsupported schematic action '{action}'. Use: read, create, append, remove, add_power, add_no_connect, add_subsheet.",
+        "error": f"Unsupported schematic action '{action}'. Use: read, create, append, edit, remove, add_power, add_no_connect, add_subsheet.",
     }
 
 
 @mcp.tool()
+@_track_trajectory("circuit_block")
 def circuit_block(
     action: str = "list",
     block_name: str = "",
@@ -437,6 +523,7 @@ def spice_sim(
 
 
 @mcp.tool()
+@_track_trajectory("pcb_layout")
 def pcb_layout(
     action: str = "read",
     pcb_path: str = "",
@@ -456,7 +543,7 @@ def pcb_layout(
     dry_run: bool = False,
     backend: str = "auto",
 ) -> dict[str, Any]:
-    """Manage `.kicad_pcb` geometry & footprints: `read`, `footprint_info`, `add`, `update`, `remove`, `set_outline` (rect/polygon/cutouts), `clean_silkscreen`, `graphics`. Supports live KiCad 10 IPC when `backend='auto'|'ipc'`."""
+    """Manage `.kicad_pcb` geometry & footprints: `read`, `footprint_info`, `add` (supports `anchor='origin'|'center'`, `board_only=True`, `exclude_from_bom`, `flip`), `update` (`anchor='origin'|'center'`), `remove`, `set_outline` (rect/polygon/cutouts/`mouse_bites`), `clean_silkscreen`, `graphics` (auto-mirrors `B.SilkS`). Supports live KiCad 10 IPC when `backend='auto'|'ipc'`."""
     act = action.strip().lower()
     if act in ("footprint_info", "inspect_footprints", "footprints_info"):
         return pcb_inspector.inspect_footprint_files(fp_paths=fp_paths or [])
@@ -530,6 +617,7 @@ def pcb_layout(
 
 
 @mcp.tool()
+@_track_trajectory("pcb_placement")
 def pcb_placement(
     action: str = "auto_place",
     pcb_path: str = "",
@@ -641,6 +729,7 @@ def pcb_placement(
 
 
 @mcp.tool()
+@_track_trajectory("pcb_zones")
 def pcb_zones(
     action: str = "add_copper",
     pcb_path: str = "",
@@ -688,6 +777,7 @@ def pcb_zones(
 
 
 @mcp.tool()
+@_track_trajectory("pcb_nets")
 def pcb_nets(
     action: str = "sync_from_schematic",
     pcb_path: str = "",
@@ -744,54 +834,87 @@ def pcb_nets(
     return {"status": "error", "error": f"Unsupported pcb_nets action '{action}'. Use: sync_from_schematic, set_netclasses, create_manifest, declare, assign, apply."}
 
 
+class PcbTracesOptions(TypedDict, total=False):
+    """Typed action-specific options for `pcb_traces` (prevents LLM key guessing)."""
+
+    # edit / add / clear / buses
+    add_segments: Annotated[list[dict[str, Any]], Field(description="edit: list of {start:[x,y], end:[x,y], width, layer, net}")]
+    add_arcs: Annotated[list[dict[str, Any]], Field(description="edit: list of {start:[x,y], mid:[x,y], end:[x,y], width, layer, net}")]
+    add_vias: Annotated[list[dict[str, Any]], Field(description="edit: list of {at:[x,y], size, drill, layers, net}")]
+    buses: Annotated[list[dict[str, Any]], Field(description="edit: list of {net, layer, width, axis, pins:[{reference, pad}]}")]
+    clear_nets: Annotated[list[str], Field(description="edit/clear: net names whose segments & vias to delete")]
+    clear_bbox: Annotated[dict[str, float], Field(description="edit/clear: {min_x, min_y, max_x, max_y} region to clear")]
+    clear_all: Annotated[bool, Field(description="edit/clear: True to remove all copper tracks and vias")]
+    # route_diff_pair
+    net_p: Annotated[str, Field(description="route_diff_pair: positive net name (e.g. /USB_DP, /XLR_HOT)")]
+    net_n: Annotated[str, Field(description="route_diff_pair: negative net name (e.g. /USB_DN, /XLR_COLD)")]
+    waypoints: Annotated[list[list[float]], Field(description="route_diff_pair: centerline [[x,y], ...] waypoints in mm")]
+    gap_mm: Annotated[float, Field(description="route_diff_pair: intra-pair edge-to-edge gap in mm (default 0.18)")]
+    match_length_mm: Annotated[float, Field(description="route_diff_pair: target length in mm for 45-deg trombone matching")]
+    # via_stitch
+    stitch_mode: Annotated[str, Field(description="via_stitch: 'grid' | 'perimeter' | 'thermal_pad' (default 'grid')")]
+    spacing_mm: Annotated[float, Field(description="via_stitch: via pitch in mm (default 3.0)")]
+    target_ref: Annotated[str, Field(description="via_stitch (thermal_pad): footprint reference (e.g. U1)")]
+    target_pad: Annotated[str, Field(description="via_stitch (thermal_pad): pad number (e.g. EP or 9)")]
+    area_bbox: Annotated[dict[str, float], Field(description="via_stitch: optional {min_x, min_y, max_x, max_y} clip region")]
+    # fanout
+    stub_length_mm: Annotated[float, Field(description="fanout: escape stub length in mm (default 1.0)")]
+    # widen & autoroute shared
+    auto_neckdown: Annotated[bool, Field(description="widen/autoroute: narrow trace entry near dense pads (default True)")]
+    min_width_mm: Annotated[float, Field(description="widen/autoroute: minimum allowed track width in mm (default 0.2)")]
+    neckdown_radius_mm: Annotated[float, Field(description="widen: neckdown radius around pads in mm (default 2.5)")]
+    # autoroute
+    route_first: Annotated[bool, Field(description="autoroute: route signal nets before post-route 4L fanout (default True on 4+L)")]
+    route_layers: Annotated[list[str], Field(description="autoroute: explicit copper layers allow-list (e.g. ['F.Cu', 'B.Cu'])")]
+    auto_fanout: Annotated[bool, Field(description="autoroute: auto-fanout SMD power/GND pads on 4+L boards (default True)")]
+    grid_step_mm: Annotated[float, Field(description="autoroute (A*): grid step in mm (default 0.5)")]
+    allow_vias: Annotated[bool, Field(description="autoroute: allow layer transitions via vias (default True)")]
+    freerouting_jar: Annotated[str, Field(description="autoroute: optional explicit path to freerouting.jar")]
+    freerouting_timeout_s: Annotated[int, Field(description="autoroute: Freerouting timeout in seconds (default 180)")]
+    cleanup_with_astar: Annotated[bool, Field(description="autoroute: run built-in A* on any nets left unrouted by Freerouting")]
+    # refill_zones
+    force_when_locked: Annotated[bool, Field(description="refill_zones: allow refill even when lock files exist")]
+
+
 @mcp.tool()
+@_track_trajectory("pcb_traces")
 def pcb_traces(
     action: str = "edit",
     pcb_path: str = "",
     output_path: str | None = None,
-    add_segments: list[dict[str, Any]] | None = None,
-    add_arcs: list[dict[str, Any]] | None = None,
-    add_vias: list[dict[str, Any]] | None = None,
-    buses: list[dict[str, Any]] | None = None,
-    clear_nets: list[str | int] | None = None,
-    clear_bbox: dict[str, Any] | None = None,
-    clear_all: bool = False,
     nets: list[str] | None = None,
-    net_p: str = "",
-    net_n: str = "",
-    waypoints: list[list[float]] | None = None,
-    gap_mm: float = 0.18,
-    layer: str = "F.Cu",
-    stitch_mode: str = "grid",
-    spacing_mm: float = 3.0,
-    target_ref: str = "",
-    target_pad: str = "",
-    area_bbox: dict[str, float] | None = None,
-    grid_step_mm: float = 0.5,
     trace_width_mm: float = 0.3,
     clearance_mm: float = 0.25,
-    allow_vias: bool = True,
     via_size_mm: float = 0.6,
     via_drill_mm: float = 0.3,
-    stub_length_mm: float = 1.0,
+    layer: str = "F.Cu",
     net_widths: dict[str, float] | None = None,
-    auto_neckdown: bool = True,
-    min_width_mm: float = 0.2,
-    neckdown_radius_mm: float = 2.5,
     router: str = "auto",
-    freerouting_jar: str | None = None,
-    freerouting_timeout_s: int = 120,
-    cleanup_with_astar: bool = False,
-    auto_fanout: bool = True,
-    force_when_locked: bool = False,
     dry_run: bool = False,
     backend: str = "auto",
+    options: PcbTracesOptions | None = None,
 ) -> dict[str, Any]:
-    """Manage copper routing: `edit` (segments/arcs/vias/buses/clear), `route_diff_pair`, `via_stitch` (GND grid/perimeter + thermal via array), `fanout`, `widen`, `autoroute` (power-plane-safe Specctra Freerouting + A*), `refill_zones`."""
+    """Manage copper routing: `edit`, `route_diff_pair`, `via_stitch`, `fanout`, `widen` (accepts `nets` or `net_widths`), `autoroute` (single-threaded `-mt 1` Specctra Freerouting + A*), `refill_zones`.
+    Pass action-specific parameters inside `options`:
+    - `edit`: `add_segments`, `add_arcs`, `add_vias`, `buses`, `clear_nets`, `clear_bbox`, `clear_all`
+    - `route_diff_pair`: `net_p`, `net_n`, `waypoints`, `gap_mm` (0.18), `match_length_mm`
+    - `via_stitch`: `stitch_mode` (`grid`|`perimeter`|`thermal_pad`), `spacing_mm` (3.0), `target_ref`, `target_pad`, `area_bbox`
+    - `fanout`: `stub_length_mm` (1.0)
+    - `widen`: `auto_neckdown` (True), `min_width_mm` (0.2), `neckdown_radius_mm` (2.5)
+    - `autoroute`: `route_first` (True on 4+L), `route_layers`, `auto_fanout` (True), `grid_step_mm` (0.5), `allow_vias` (True), `auto_neckdown` (True), `min_width_mm` (0.2), `freerouting_jar`, `freerouting_timeout_s` (180), `cleanup_with_astar` (False)
+    - `refill_zones`: `force_when_locked` (False)"""
+    opt = dict(options or {})
     act = action.strip().lower()
     if dry_run and act not in ("edit", "add", "clear", "buses", "route_diff_pair", "via_stitch"):
         return {"status": "error", "error": f"dry_run is only supported for pcb_traces edit actions, not '{action}'."}
     if act in ("edit", "add", "clear", "buses"):
+        add_segments = opt.get("add_segments")
+        add_arcs = opt.get("add_arcs")
+        add_vias = opt.get("add_vias")
+        buses = opt.get("buses")
+        clear_nets = opt.get("clear_nets")
+        clear_bbox = opt.get("clear_bbox")
+        clear_all = bool(opt.get("clear_all", False))
         if (add_segments or add_vias) and not any([add_arcs, buses, clear_nets, clear_bbox, clear_all]):
             be = resolve_backend(pcb_path=pcb_path, mode=backend)
             if be.mode == "ipc":
@@ -808,33 +931,48 @@ def pcb_traces(
             clear_all=clear_all or (act == "clear" and not clear_nets and not clear_bbox),
             dry_run=dry_run,
         )
+    def _opt_float(key: str, default: float, alias: str | None = None) -> float:
+        val = opt.get(key)
+        if val is None and alias is not None:
+            val = opt.get(alias)
+        return float(default if val is None else val)
+
+    def _opt_int(key: str, default: int) -> int:
+        val = opt.get(key)
+        return int(default if val is None else val)
+
     if act in ("route_diff_pair", "diff_pair"):
+        net_p = str(opt.get("net_p", ""))
+        net_n = str(opt.get("net_n", ""))
+        waypoints = opt.get("waypoints")
         if not net_p or not net_n or not waypoints:
-            return {"status": "error", "error": "route_diff_pair requires 'net_p', 'net_n', and 'waypoints'."}
+            return {"status": "error", "error": "route_diff_pair requires options={'net_p', 'net_n', 'waypoints'}."}
         return pcb_editor.route_differential_pair(
             pcb_path=pcb_path,
             net_p=net_p,
             net_n=net_n,
             waypoints=waypoints,
             width_mm=trace_width_mm,
-            gap_mm=gap_mm,
+            gap_mm=_opt_float("gap_mm", 0.18),
             layer=layer,
+            match_length_mm=opt.get("match_length_mm"),
+            clearance_mm=clearance_mm,
             output_path=output_path,
             dry_run=dry_run,
         )
     if act in ("via_stitch", "stitch"):
-        target_net = (nets[0] if nets else "GND")
+        target_net = (nets[0] if nets else str(opt.get("net", "GND")))
         return pcb_editor.add_via_stitching(
             pcb_path=pcb_path,
             net=target_net,
-            mode=stitch_mode,
-            spacing_mm=spacing_mm,
+            mode=str(opt.get("stitch_mode") or opt.get("mode") or "grid"),
+            spacing_mm=_opt_float("spacing_mm", 3.0),
             clearance_mm=clearance_mm,
             via_size_mm=via_size_mm,
             via_drill_mm=via_drill_mm,
-            target_ref=target_ref,
-            target_pad=target_pad,
-            area_bbox=area_bbox,
+            target_ref=str(opt.get("target_ref") or ""),
+            target_pad=str(opt.get("target_pad") or ""),
+            area_bbox=opt.get("area_bbox"),
             output_path=output_path,
             dry_run=dry_run,
         )
@@ -842,7 +980,7 @@ def pcb_traces(
         return pcb_editor.fanout_power_vias(
             pcb_path=pcb_path,
             nets=nets,
-            stub_length_mm=stub_length_mm,
+            stub_length_mm=_opt_float("stub_length_mm", 1.0),
             trace_width_mm=trace_width_mm,
             via_size_mm=via_size_mm,
             via_drill_mm=via_drill_mm,
@@ -850,12 +988,30 @@ def pcb_traces(
             output_path=output_path,
         )
     if act in ("widen", "widen_nets", "update_widths"):
+        eff_widths: dict[str, float] = dict(net_widths or {})
+        if nets and not eff_widths:
+            # Resolve target widths from .kicad_pro netclasses + IPC-2221 audit recommendations
+            pro_w = electrical_editor.resolve_net_widths_from_pro(pcb_path, list(nets))
+            ipc_map: dict[str, float] = {}
+            try:
+                tr = pcb_inspector.analyze_pcb_traces(pcb_path=pcb_path)
+                for row in tr.get("power_net_analysis") or []:
+                    rnet = str(row.get("net") or "")
+                    if rnet:
+                        rw = float(row.get("ipc_min_width_mm") or 0.5)
+                        if row.get("voltage_drop_exceeded"):
+                            rw = max(rw, round(rw * 1.4, 3))
+                        ipc_map[rnet] = round(rw, 3)
+            except Exception:
+                pass
+            for n in nets:
+                eff_widths[n] = round(max(float(pro_w.get(n, 0.0)), float(ipc_map.get(n, 0.0)), float(trace_width_mm)), 3)
         return pcb_editor.update_trace_widths(
             pcb_path=pcb_path,
-            net_widths=net_widths,
-            min_width_mm=min_width_mm,
-            adaptive_neckdown=auto_neckdown,
-            neckdown_radius_mm=neckdown_radius_mm,
+            net_widths=eff_widths or None,
+            min_width_mm=_opt_float("min_width_mm", 0.2, alias="min_track_width_mm"),
+            adaptive_neckdown=bool(True if opt.get("auto_neckdown") is None else opt.get("auto_neckdown")),
+            neckdown_radius_mm=_opt_float("neckdown_radius_mm", 2.5),
             clearance_mm=clearance_mm,
             output_path=output_path,
         )
@@ -863,24 +1019,37 @@ def pcb_traces(
         return pcb_editor.autoroute_pcb_nets(
             pcb_path=pcb_path,
             nets=nets,
-            grid_step_mm=grid_step_mm,
+            grid_step_mm=_opt_float("grid_step_mm", 0.5),
             trace_width_mm=trace_width_mm,
             clearance_mm=clearance_mm,
-            allow_vias=allow_vias,
+            allow_vias=bool(True if opt.get("allow_vias") is None else opt.get("allow_vias")),
             via_size_mm=via_size_mm,
             via_drill_mm=via_drill_mm,
             output_path=output_path,
             net_widths=net_widths,
-            auto_neckdown=auto_neckdown,
+            auto_neckdown=bool(True if opt.get("auto_neckdown") is None else opt.get("auto_neckdown")),
             router=router,
-            freerouting_jar=freerouting_jar,
-            freerouting_timeout_s=freerouting_timeout_s,
-            min_track_width_mm=min_width_mm,
-            cleanup_with_astar=cleanup_with_astar,
-            auto_fanout=auto_fanout,
+            freerouting_jar=opt.get("freerouting_jar"),
+            freerouting_timeout_s=_opt_int("freerouting_timeout_s", 180),
+            min_track_width_mm=_opt_float("min_width_mm", 0.2, alias="min_track_width_mm"),
+            cleanup_with_astar=bool(opt.get("cleanup_with_astar", False)),
+            auto_fanout=bool(True if opt.get("auto_fanout") is None else opt.get("auto_fanout")),
+            route_first=opt.get("route_first"),
+            route_layers=opt.get("route_layers"),
         )
     if act in ("refill_zones", "refill"):
-        return pcb_zones(action="refill", pcb_path=pcb_path, output_path=output_path, force_when_locked=force_when_locked, backend=backend)
+        be = resolve_backend(pcb_path=pcb_path, mode=backend)
+        if be.mode == "ipc":
+            return be.refill_zones(
+                pcb_path=pcb_path,
+                output_path=output_path,
+                force_when_locked=bool(opt.get("force_when_locked", False)),
+            )
+        return _get_cli().refill_pcb_zones(
+            pcb_path=pcb_path,
+            output_path=output_path,
+            force_when_locked=bool(opt.get("force_when_locked", False)),
+        )
     return {
         "status": "error",
         "error": f"Unsupported pcb_traces action '{action}'. Use: edit, route_diff_pair, via_stitch, fanout, widen, autoroute, refill_zones.",
@@ -915,6 +1084,7 @@ def calc_engineering(
 def pcb_audit(
     pcb_path: str,
     check: str = "all",
+    compact: bool = True,
     net_filter: str | None = None,
     tolerance_mm: float = 0.05,
     net_currents_a: dict[str, float] | None = None,
@@ -928,9 +1098,21 @@ def pcb_audit(
     standoff_height_mm: float = 10.0,
     mezzanine_modules: list[dict[str, Any]] | None = None,
     max_diff_skew_mm: float = 0.5,
+    ref: str = "",
+    center_mm: list[float] | None = None,
+    window_mm: float = 20.0,
 ) -> dict[str, Any]:
-    """Unified RuleEngine PCB audit: `all`, `ratsnest`, `unrouted`, `traces` (IPC-2221 + ΔU + 3V3/5V decoupling), `mechanical`, `keepouts`, `return_path`, `diff_pairs`."""
+    """Unified RuleEngine PCB audit: `all` (compact=True default), `ratsnest`, `unrouted`, `traces`, `mechanical`, `keepouts`, `return_path`, `diff_pairs`, `spatial` (2D vector spatial digest around `ref` or `center_mm`)."""
     kind = check.strip().lower()
+    if kind in ("spatial", "spatial_digest"):
+        import spatial_index
+
+        return spatial_index.build_spatial_digest(
+            pcb_path=pcb_path,
+            ref=ref,
+            center_mm=center_mm,
+            window_mm=window_mm,
+        )
     if kind == "ratsnest":
         return pcb_inspector.analyze_ratsnest(pcb_path=pcb_path)
     if kind == "unrouted":
@@ -978,14 +1160,16 @@ def pcb_audit(
             standoff_height_mm=standoff_height_mm,
             mezzanine_modules=mezzanine_modules,
             max_diff_skew_mm=max_diff_skew_mm,
+            compact=compact,
         )
     return {
         "status": "error",
-        "error": f"Unsupported pcb_audit check '{check}'. Use: all, ratsnest, unrouted, traces, mechanical, keepouts, return_path, diff_pairs.",
+        "error": f"Unsupported pcb_audit check '{check}'. Use: all, ratsnest, unrouted, traces, mechanical, keepouts, return_path, diff_pairs, spatial.",
     }
 
 
 @mcp.tool()
+@_track_trajectory("run_electrical_pipeline")
 def run_electrical_pipeline(
     pcb_path: str,
     netlist_path: str | None = None,
@@ -1088,10 +1272,14 @@ def export_project(
     center_mm: list[float] | None = None,
     size_mm: float = 20.0,
     crop_format: str = "svg",
+    grid_mm: float = 2.0,
+    drc_markers: list[dict[str, Any]] | None = None,
     jobset_file: str = "",
 ) -> dict[str, Any]:
-    """Export KiCad 10 fabrication, CAD, and Vision-in-the-Loop outputs: `gerbers`, `drill`, `pos`, `bom`, `jlcpcb_bom_cpl`, `ipc2581`, `odb`, `step`, `glb`, `dxf`, `pcb_svg`, `sch_svg`, `sch_pdf`, `3d`, `crop_region`, `jobset`, `stats`."""
+    """Export KiCad 10 fabrication, CAD, and Vision-in-the-Loop outputs: `gerbers`, `drill`, `pos`, `bom`, `jlcpcb_bom_cpl`, `ipc2581`, `odb`, `step`, `glb`, `dxf`, `pcb_svg`, `sch_svg`, `sch_pdf`, `3d`, `crop_region` (mm grid + DRC markers), `jobset`, `stats`."""
     kind = export_type.strip().lower()
+    if kind not in ("stats", "jobset") and not str(output_path or "").strip():
+        return {"status": "error", "error": f"output_path is required for export_type='{export_type}'."}
     if kind in ("jlcpcb_bom_cpl", "bom_cpl", "jlcpcb"):
         return manufacturing_export.export_jlcpcb_bom_cpl(pcb_path=target_path, output_dir=output_path)
 
@@ -1140,6 +1328,8 @@ def export_project(
             layers=layers,
             fmt=crop_format,
             side=side,
+            grid_mm=grid_mm,
+            drc_markers=drc_markers,
             cli=cli,
         )
     if kind == "jobset":

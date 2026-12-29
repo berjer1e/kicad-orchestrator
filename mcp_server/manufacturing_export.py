@@ -14,6 +14,30 @@ except ImportError:
 
 _LCSC_RE = re.compile(r"\bC\d{4,9}\b")
 
+# Standard KiCad-to-JLCPCB 0-degree orientation offset table (degrees CCW)
+_JLCPCB_ROT_RULES: tuple[tuple[str, float], ...] = (
+    (r"(?:^|[_:\-])SOT-?23-[56](?:$|[_:\-])", 270.0),
+    (r"(?:^|[_:\-])SOT-?23W?(?:$|[_:\-])", 180.0),
+    (r"(?:^|[_:\-])SOT-?223(?:$|[_:\-])", 180.0),
+    (r"(?:^|[_:\-])SOT-?89(?:$|[_:\-])", 180.0),
+    (r"(?:^|[_:\-])(?:[A-Z]*SOIC|[A-Z]*SOP|SSOP|TSSOP|MSOP|HTSSOP|QSOP)", 270.0),
+    (r"(?:^|[_:\-])(?:[A-Z]*QFN|[A-Z]*DFN|[A-Z]*QFP)", 270.0),
+    (r"(?:^|[_:\-])(?:D_SOD|SOD-?123|SOD-?323|D_SMA|D_SMB|D_SMC|LED_)", 180.0),
+    (r"(?:^|[_:\-])USB_C", 180.0),
+    (r"(?:^|[_:\-])JST_XH", 0.0),
+)
+
+_NON_ASSEMBLY_REF_RE = re.compile(r"^(?:H\d*|MH\d*|FID\d*|TP\d*|LOGO\w*)$", re.IGNORECASE)
+
+
+def _jlcpcb_rotation_offset(footprint_name: str) -> float:
+    """Return JLCPCB Pick-and-Place zero-orientation correction offset (degrees) for a KiCad footprint name."""
+    upper = footprint_name.upper()
+    for pat, deg in _JLCPCB_ROT_RULES:
+        if re.search(pat, upper):
+            return deg
+    return 0.0
+
 
 def _extract_fp_properties(fp_node: list[Any]) -> dict[str, str]:
     """Extract `(property "<key>" "<val>" ...)` pairs from a footprint S-expression node."""
@@ -28,6 +52,7 @@ def export_jlcpcb_bom_cpl(
     pcb_path: str,
     output_dir: str,
     project_name: str = "",
+    apply_jlcpcb_rotations: bool = True,
 ) -> dict[str, Any]:
     """Generate JLCPCB-ready `bom_jlcpcb.csv` and `cpl_jlcpcb.csv` directly from a `.kicad_pcb`."""
     pcb = Path(pcb_path).expanduser().resolve()
@@ -49,10 +74,17 @@ def export_jlcpcb_bom_cpl(
         props = _extract_fp_properties(fp_node)
         ref = props.get("Reference", "")
         if not ref:
+            for fpt in pcb_inspector._child_nodes(fp_node, "fp_text"):
+                if len(fpt) >= 3 and str(fpt[1]) == "reference":
+                    ref = str(fpt[2])
+                    break
+        if not ref:
             continue
         props_by_ref[ref] = props
         attr_node = pcb_inspector._first_child(fp_node, "attr")
-        if attr_node and any(str(tok) in ("exclude_from_bom", "exclude_from_pos_files", "dnp") for tok in attr_node[1:]):
+        dnp_node = pcb_inspector._first_child(fp_node, "dnp")
+        is_dnp = bool(dnp_node and (len(dnp_node) == 1 or str(dnp_node[1]).lower() == "yes"))
+        if is_dnp or (attr_node and any(str(tok) in ("exclude_from_bom", "exclude_from_pos_files", "board_only", "dnp") for tok in attr_node[1:])):
             excluded_refs.add(ref)
 
     bom_groups: dict[tuple[str, str, str], list[str]] = {}
@@ -62,7 +94,7 @@ def export_jlcpcb_bom_cpl(
         ref = str(fp.get("reference", "")).strip()
         if not ref or ref in excluded_refs:
             continue
-        if ref.upper().startswith(("H", "MH", "FID", "TP", "LOGO")):
+        if _NON_ASSEMBLY_REF_RE.match(ref):
             continue
 
         val = str(fp.get("value", "")).strip() or ref
@@ -90,13 +122,22 @@ def export_jlcpcb_bom_cpl(
 
         layer_raw = str(fp.get("layer", "F.Cu"))
         jlc_layer = "Bottom" if layer_raw.startswith("B.") else "Top"
-        rot = float(pos.get("rotation", 0.0)) % 360.0
+        raw_rot = float(pos.get("rotation", 0.0)) % 360.0
+        if apply_jlcpcb_rotations:
+            offset = _jlcpcb_rotation_offset(fp_short)
+            if jlc_layer == "Bottom":
+                rot = ((180.0 - raw_rot) + offset) % 360.0
+            else:
+                rot = (raw_rot + offset) % 360.0
+        else:
+            rot = raw_rot
+        rot_norm = round(rot, 1) % 360.0
         cpl_rows.append([
             ref,
             f"{mid_x:.4f}mm",
             f"{-mid_y:.4f}mm",
             jlc_layer,
-            f"{rot:.1f}",
+            f"{rot_norm:.1f}",
         ])
 
     with bom_path.open("w", newline="", encoding="utf-8") as f:
@@ -118,4 +159,10 @@ def export_jlcpcb_bom_cpl(
         "cpl_path": str(cpl_path),
         "bom_groups": len(bom_groups),
         "cpl_components": len(cpl_rows),
+        "jlcpcb_rotations_applied": bool(apply_jlcpcb_rotations),
+        "rotation_warning": (
+            "JLCPCB CPL rotation offsets use KiCad standard library heuristics and can differ between "
+            "KiCad 10 and EasyEDA/LCSC footprints; ALWAYS visually verify part orientations in JLCPCB's "
+            "2D/3D PCB Assembly viewer before placing a production order."
+        ),
     }

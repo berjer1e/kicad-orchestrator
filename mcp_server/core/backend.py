@@ -291,11 +291,21 @@ class KiCadIPCBackend:
         try:
             from_mm = None
             kipy_geom = None
+            bl_b_cu: Any = 34  # BoardLayer.BL_B_Cu in kicad-python protobuf
             try:
                 kipy_geom = importlib.import_module("kipy.geometry")
                 from_mm = importlib.import_module("kipy.util.units").from_mm
+                bt_pb2 = importlib.import_module("kipy.proto.board.board_types_pb2")
+                bl_b_cu = getattr(bt_pb2.BoardLayer, "BL_B_Cu", 34)
             except Exception:
                 pass
+
+            def _is_fp_on_back(fp_obj: Any) -> bool:
+                lyr = getattr(fp_obj, "layer", None)
+                if lyr == bl_b_cu:
+                    return True
+                s = str(lyr).upper()
+                return "B_CU" in s or "B.CU" in s
 
             fps = board.get_footprints()
             to_update: list[Any] = []
@@ -306,27 +316,99 @@ class KiCadIPCBackend:
                 if ref_text not in placements:
                     continue
                 spec = placements[ref_text]
-                if "x" in spec and "y" in spec:
-                    if kipy_geom is not None and from_mm is not None:
-                        fp.position = kipy_geom.Vector2.from_xy(from_mm(float(spec["x"])), from_mm(float(spec["y"])))
+                rot_val = spec.get("rotation", spec.get("rotation_deg"))
+                x_val = spec.get("x", spec.get("x_mm"))
+                y_val = spec.get("y", spec.get("y_mm"))
+                old_rot_deg = 0.0
+                if rot_val is not None:
+                    cur_ori = getattr(fp, "orientation", None)
+                    if hasattr(cur_ori, "degrees"):
+                        old_rot_deg = float(cur_ori.degrees)
+                    elif isinstance(cur_ori, (int, float)):
+                        old_rot_deg = float(cur_ori)
+                if x_val is not None and y_val is not None:
+                    tx_mm, ty_mm = float(x_val), float(y_val)
+                    anchor = str(spec.get("anchor", "origin")).strip().lower()
+                    if anchor == "center" and hasattr(board, "get_item_bounding_box"):
+                        try:
+                            import math as _math
+
+                            bbox = board.get_item_bounding_box(fp, include_text=False)
+                            if bbox is not None and hasattr(bbox, "center"):
+                                c_pt = bbox.center()
+                                cur_pos = getattr(fp, "position", None)
+                                d_rad = _math.radians(float(rot_val) - old_rot_deg) if rot_val is not None else 0.0
+                                cos_d, sin_d = _math.cos(d_rad), _math.sin(d_rad)
+                                if hasattr(cur_pos, "x") and kipy_geom is not None and from_mm is not None:
+                                    ox_nm = int(getattr(c_pt, "x", 0)) - int(getattr(cur_pos, "x", 0))
+                                    oy_nm = int(getattr(c_pt, "y", 0)) - int(getattr(cur_pos, "y", 0))
+                                    rox_nm = int(round(ox_nm * cos_d + oy_nm * sin_d))
+                                    roy_nm = int(round(-ox_nm * sin_d + oy_nm * cos_d))
+                                    fp.position = kipy_geom.Vector2.from_xy(
+                                        from_mm(tx_mm) - rox_nm,
+                                        from_mm(ty_mm) - roy_nm,
+                                    )
+                                elif hasattr(cur_pos, "x"):
+                                    ox = float(getattr(c_pt, "x", 0.0)) - float(getattr(cur_pos, "x", 0.0))
+                                    oy = float(getattr(c_pt, "y", 0.0)) - float(getattr(cur_pos, "y", 0.0))
+                                    rox = ox * cos_d + oy * sin_d
+                                    roy = -ox * sin_d + oy * cos_d
+                                    fp.position = (tx_mm - rox, ty_mm - roy)
+                                elif isinstance(cur_pos, (tuple, list)) and len(cur_pos) >= 2:
+                                    cx_v = float(getattr(c_pt, "x", c_pt[0] if isinstance(c_pt, (tuple, list)) else 0.0))
+                                    cy_v = float(getattr(c_pt, "y", c_pt[1] if isinstance(c_pt, (tuple, list)) else 0.0))
+                                    ox = cx_v - float(cur_pos[0])
+                                    oy = cy_v - float(cur_pos[1])
+                                    rox = ox * cos_d + oy * sin_d
+                                    roy = -ox * sin_d + oy * cos_d
+                                    fp.position = (tx_mm - rox, ty_mm - roy)
+                                else:
+                                    fp.position = (
+                                        kipy_geom.Vector2.from_xy(from_mm(tx_mm), from_mm(ty_mm))
+                                        if (kipy_geom is not None and from_mm is not None)
+                                        else (tx_mm, ty_mm)
+                                    )
+                            else:
+                                fp.position = (
+                                    kipy_geom.Vector2.from_xy(from_mm(tx_mm), from_mm(ty_mm))
+                                    if (kipy_geom is not None and from_mm is not None)
+                                    else (tx_mm, ty_mm)
+                                )
+                        except Exception:
+                            fp.position = (
+                                kipy_geom.Vector2.from_xy(from_mm(tx_mm), from_mm(ty_mm))
+                                if (kipy_geom is not None and from_mm is not None)
+                                else (tx_mm, ty_mm)
+                            )
+                    elif kipy_geom is not None and from_mm is not None:
+                        fp.position = kipy_geom.Vector2.from_xy(from_mm(tx_mm), from_mm(ty_mm))
                     else:
-                        fp.position = (float(spec["x"]), float(spec["y"]))
-                if "rotation" in spec:
+                        fp.position = (tx_mm, ty_mm)
+                if rot_val is not None:
                     if kipy_geom is not None and hasattr(kipy_geom, "Angle"):
-                        fp.orientation = kipy_geom.Angle.from_degrees(float(spec["rotation"]))
+                        fp.orientation = kipy_geom.Angle.from_degrees(float(rot_val))
                     else:
-                        fp.orientation = float(spec["rotation"])
+                        fp.orientation = float(rot_val)
                 to_update.append(fp)
                 moved.append(ref_text)
+
+                on_back = _is_fp_on_back(fp)
                 raw_lyr = str(spec.get("layer", spec.get("side", ""))).strip().lower()
-                if spec.get("flip") or raw_lyr in ("b", "back", "bottom", "b.cu"):
-                    to_flip.append(fp)
-                    flipped.append(ref_text)
+                need_flip = False
+                if spec.get("flip"):
+                    need_flip = True
+                elif raw_lyr in ("b", "back", "bottom", "b.cu") and not on_back:
+                    need_flip = True
+                elif raw_lyr in ("f", "front", "top", "f.cu") and on_back:
+                    need_flip = True
+                if need_flip:
+                    to_flip.append((ref_text, fp))
 
             if to_update:
                 board.update_items(to_update)
             if to_flip and hasattr(board, "flip_items"):
-                board.flip_items(to_flip)
+                board.flip_items([fp for _, fp in to_flip])
+                flipped.extend(r for r, _ in to_flip)
             board.push_commit(commit, f"kicad-orchestrator: move {len(moved)} footprint(s)")
             return {
                 "status": "ok",

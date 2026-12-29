@@ -21,6 +21,28 @@ except ModuleNotFoundError as exc:
     server = None
     _SERVER_IMPORT_ERROR = str(exc)
 
+_PCB_TRACES_TOP_KEYS = {
+    "action", "pcb_path", "output_path", "nets", "trace_width_mm", "clearance_mm",
+    "via_size_mm", "via_drill_mm", "layer", "net_widths", "router", "dry_run", "backend", "options",
+}
+
+
+def _call_pcb_traces_compat(default_action: str | None = None, **kw: Any) -> Any:
+    """Route flat legacy kwargs into `server.pcb_traces(..., options={...})` for backward compatibility."""
+    top: dict[str, Any] = {}
+    opts: dict[str, Any] = dict(kw.pop("options", None) or {})
+    if default_action is not None and "action" not in kw:
+        top["action"] = default_action
+    for k, v in kw.items():
+        if k in _PCB_TRACES_TOP_KEYS:
+            top[k] = v
+        else:
+            opts[k] = v
+    if opts:
+        top["options"] = opts
+    return server.pcb_traces(**top)
+
+
 _TOOLS: dict[str, Any] = {}
 if server is not None:
     _TOOLS = {
@@ -33,7 +55,7 @@ if server is not None:
         "pcb_placement": server.pcb_placement,
         "pcb_zones": server.pcb_zones,
         "pcb_nets": server.pcb_nets,
-        "pcb_traces": server.pcb_traces,
+        "pcb_traces": lambda **kw: _call_pcb_traces_compat(None, **kw),
         "calc_engineering": server.calc_engineering,
         "pcb_audit": server.pcb_audit,
         "run_electrical_pipeline": server.run_electrical_pipeline,
@@ -68,9 +90,9 @@ if server is not None:
         "assign_pad_nets": lambda **kw: server.pcb_nets(action="assign", **kw),
         "apply_netlist_to_pcb": lambda **kw: server.pcb_nets(action="apply", **kw),
         "set_netclasses": lambda **kw: server.pcb_nets(action="set_netclasses", **kw),
-        "edit_pcb_traces": lambda **kw: server.pcb_traces(action="edit", **kw),
-        "fanout_power_vias": lambda **kw: server.pcb_traces(action="fanout", **kw),
-        "autoroute_pcb_nets": lambda **kw: server.pcb_traces(action="autoroute", **kw),
+        "edit_pcb_traces": lambda **kw: _call_pcb_traces_compat("edit", **kw),
+        "fanout_power_vias": lambda **kw: _call_pcb_traces_compat("fanout", **kw),
+        "autoroute_pcb_nets": lambda **kw: _call_pcb_traces_compat("autoroute", **kw),
         "refill_pcb_zones": lambda **kw: server.pcb_zones(action="refill", **kw),
         "analyze_ratsnest": lambda **kw: server.pcb_audit(check="ratsnest", **kw),
         "find_unrouted_pads": lambda **kw: server.pcb_audit(check="unrouted", **kw),
@@ -111,8 +133,8 @@ TOOL_CALL_CHEATSHEET: dict[str, str] = {
     "pcb_nets_sync": "pcb_nets(action='sync_from_schematic', pcb_path=..., sch_path=..., place_missing_footprints=True)",
     "pcb_placement_rel": "pcb_placement(action='place_relative', pcb_path=..., ref='C1', anchor_ref='U1', anchor_pad='1', distance_mm=1.5)",
     "pcb_zones_keepout": "pcb_zones(action='add_keepout', pcb_path=..., keepout_zones=[{'name':'RF_ANT','min_x':0,'min_y':0,'max_x':15,'max_y':10,'layers':['*.Cu']}])",
-    "pcb_traces_stitch": "pcb_traces(action='via_stitch', pcb_path=..., nets=['GND'], stitch_mode='grid'|'perimeter'|'thermal_pad', spacing_mm=3.0)",
-    "pcb_traces_autoroute": "pcb_traces(action='autoroute', pcb_path=..., router='auto', auto_fanout=True, clearance_mm=0.2)",
+    "pcb_traces_stitch": "pcb_traces(action='via_stitch', pcb_path=..., nets=['GND'], options={'stitch_mode':'grid'|'perimeter'|'thermal_pad', 'spacing_mm':3.0})",
+    "pcb_traces_autoroute": "pcb_traces(action='autoroute', pcb_path=..., router='auto', clearance_mm=0.2, options={'route_first':True, 'auto_fanout':True})",
     "calc_engineering": "calc_engineering(calc_type='impedance'|'trace_current'|'thermal_vias'|'creepage'|'decoupling', params={...})",
     "run_validations_drc": "run_validations(target_path=..., validation_type='drc', schematic_parity=True, refill_zones=True, compact=True)",
     "export_crop": "export_project(target_path=..., output_path=..., export_type='crop_region', ref='U1', size_mm=20.0)",
@@ -146,7 +168,7 @@ def _build_stage_report(
         )
     if not traces_ok:
         next_actions.append(
-            "Widen undersized power trunks via pcb_traces(action='widen', net_widths={'NET': width_mm}, auto_neckdown=True)."
+            "Widen undersized power trunks via pcb_traces(action='widen', net_widths={'NET': width_mm}, options={'auto_neckdown': True})."
         )
     if not silk_ok:
         next_actions.append(
@@ -201,7 +223,7 @@ def save_state_summary(pcb_path: str, output_json: str) -> dict[str, Any]:
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
     layout = server.pcb_layout(action="read", pcb_path=str(resolved_pcb), compact=True)
-    audit = server.pcb_audit(pcb_path=str(resolved_pcb), check="all")
+    audit = server.pcb_audit(pcb_path=str(resolved_pcb), check="all", compact=False)
     ratsnest = audit.get("ratsnest", {})
     unrouted = audit["unrouted_pads"]
     traces = audit["traces"]
@@ -335,17 +357,45 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "error", "error": "Tool arguments must decode to a JSON object."}))
         return 1
 
+    import os
     import trajectory_logger
 
+    _SERVER_TRACKED = {
+        "schematic", "circuit_block", "pcb_layout", "pcb_placement",
+        "pcb_zones", "pcb_nets", "pcb_traces", "run_electrical_pipeline",
+    }
     record_traj = trajectory_logger.is_trajectory_recording_enabled(parsed.record_trajectory)
+    is_server_tracked = parsed.tool_name in _SERVER_TRACKED
+
+    old_env_log = os.environ.get("KICAD_MCP_TRAJECTORY_LOG")
+    old_env_sess = os.environ.get("KICAD_MCP_TRAJECTORY_SESSION")
     pcb_candidate = str(tool_args.get("pcb_path") or tool_args.get("target_path") or "")
-    metrics_before = trajectory_logger.collect_compact_pcb_metrics(pcb_candidate) if record_traj and pcb_candidate else None
+    metrics_before = (
+        trajectory_logger.collect_compact_pcb_metrics(pcb_candidate)
+        if (record_traj and not is_server_tracked and pcb_candidate)
+        else None
+    )
 
-    result = run_tool(parsed.tool_name, tool_args)
+    if record_traj and is_server_tracked:
+        os.environ["KICAD_MCP_TRAJECTORY_LOG"] = "1"
+        if parsed.session_id and parsed.session_id != "default":
+            os.environ["KICAD_MCP_TRAJECTORY_SESSION"] = parsed.session_id
+    try:
+        result = run_tool(parsed.tool_name, tool_args)
+    finally:
+        if record_traj and is_server_tracked:
+            if old_env_log is None:
+                os.environ.pop("KICAD_MCP_TRAJECTORY_LOG", None)
+            else:
+                os.environ["KICAD_MCP_TRAJECTORY_LOG"] = old_env_log
+            if old_env_sess is None:
+                os.environ.pop("KICAD_MCP_TRAJECTORY_SESSION", None)
+            else:
+                os.environ["KICAD_MCP_TRAJECTORY_SESSION"] = old_env_sess
 
-    if record_traj:
+    if record_traj and not is_server_tracked:
         after_pcb = str(
-            (result.get("pcb_path") or result.get("output_path") if isinstance(result, dict) else None)
+            (result.get("saved_path") or result.get("pcb_path") or result.get("output_path") if isinstance(result, dict) else None)
             or pcb_candidate
         )
         metrics_after = trajectory_logger.collect_compact_pcb_metrics(after_pcb) if after_pcb else None

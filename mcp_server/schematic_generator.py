@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from pathlib import Path
@@ -190,15 +191,22 @@ def _instance(
 
 
 def _iter_net_connections(net: dict[str, Any]) -> list[tuple[str, str]]:
-    """Normalize both `connections: [{reference, pad}]` and shorthand `pins: ['R1.1']` net specs."""
+    """Normalize both `connections` and `pins` whether entries are dicts `{reference, pad|pin}` or strings `'R1.1'` / `'R1:1'`."""
     conns: list[tuple[str, str]] = []
-    for connection in net.get("connections") or []:
-        if isinstance(connection, dict):
-            conns.append((str(connection["reference"]), str(connection["pad"])))
-    for token in net.get("pins") or []:
-        if isinstance(token, str) and "." in token:
-            ref, pad = token.split(".", 1)
-            conns.append((ref.strip(), pad.strip()))
+    for item in list(net.get("connections") or []) + list(net.get("pins") or []):
+        if isinstance(item, dict):
+            ref = str(item.get("reference", item.get("ref", ""))).strip()
+            pad = str(item.get("pad", item.get("pin", ""))).strip()
+            if ref and pad:
+                conns.append((ref, pad))
+        elif isinstance(item, str):
+            tok = item.strip()
+            if "." in tok:
+                ref, pad = tok.split(".", 1)
+                conns.append((ref.strip(), pad.strip()))
+            elif ":" in tok:
+                ref, pad = tok.split(":", 1)
+                conns.append((ref.strip(), pad.strip()))
     return conns
 
 
@@ -357,26 +365,54 @@ def _compute_pin_sheet_endpoints(
     return endpoints
 
 
-def _remove_schematic_symbols_by_ref(sch_text: str, remove_refs: set[str]) -> tuple[str, list[str]]:
-    """Remove top-level `(symbol ...)` blocks matching `remove_refs` from a `.kicad_sch` string."""
-    removed: list[str] = []
-    out_parts: list[str] = []
-    last = 0
-    idx = 0
+def _sch_pin_world(
+    sx: float,
+    sy: float,
+    lx: float,
+    ly: float,
+    rot_deg: float = 0.0,
+    mirror: str = "",
+) -> tuple[float, float]:
+    """Transform symbol-local pin `(lx, ly)` (Y-up in KiCad library) to schematic sheet `(x, y)` (Y-down)."""
+    px, py = lx, ly
+    if mirror == "x":
+        py = -py
+    elif mirror == "y":
+        px = -px
+    rad = math.radians(rot_deg % 360.0)
+    ca, sa = math.cos(rad), math.sin(rad)
+    rx = px * ca - py * sa
+    ry = px * sa + py * ca
+    return (round(sx + rx, 4), round(sy - ry, 4))
+
+
+def _extract_top_level_sch_blocks(sch_text: str, tags: set[str]) -> list[tuple[int, int, str, str]]:
+    """Extract top-level `(tag ...)` blocks `(line_start, end, tag, block)` from `.kicad_sch` text."""
+    out: list[tuple[int, int, str, str]] = []
     n = len(sch_text)
+    idx = 0
     while idx < n:
-        pos = sch_text.find("\t(symbol\n", idx)
-        if pos == -1:
-            pos = sch_text.find("\t(symbol ", idx)
+        # Match `\t(<tag>` at top indentation level
+        pos = sch_text.find("\t(", idx)
         if pos == -1:
             break
+        if pos > 0 and sch_text[pos - 1] != "\n":
+            idx = pos + 2
+            continue
         start = pos + 1
+        j = start + 1
+        while j < n and sch_text[j] not in (" ", "\t", "\n", "\r", ")"):
+            j += 1
+        tag = sch_text[start + 1 : j]
+        if tag not in tags:
+            idx = j
+            continue
         depth = 0
         quoted = False
         escaped = False
-        j = start
-        while j < n:
-            ch = sch_text[j]
+        k = start
+        while k < n:
+            ch = sch_text[k]
             if quoted:
                 if escaped:
                     escaped = False
@@ -391,19 +427,127 @@ def _remove_schematic_symbols_by_ref(sch_text: str, remove_refs: set[str]) -> tu
             elif ch == ")":
                 depth -= 1
                 if depth == 0:
-                    j += 1
+                    k += 1
                     break
-            j += 1
-        block = sch_text[start:j]
-        m_ref = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', block)
-        ref = m_ref.group(1) if m_ref else None
-        if ref and ref in remove_refs:
-            out_parts.append(sch_text[last:pos])
-            last = j
-            removed.append(ref)
-        idx = j
+            k += 1
+        out.append((pos, k, tag, sch_text[start:k]))
+        idx = k
+    return out
+
+
+def _remove_schematic_symbols_by_ref(sch_text: str, remove_refs: set[str]) -> tuple[str, list[str]]:
+    """Remove `(symbol ...)` blocks matching `remove_refs` PLUS any attached dangling wires, labels, and no_connects."""
+    try:
+        from core.sexpr import child_nodes, first_child, parse_sexpr
+    except ImportError:
+        from .core.sexpr import child_nodes, first_child, parse_sexpr
+
+    tree = parse_sexpr(sch_text)
+    lib_pins: dict[str, dict[str, tuple[float, float, int]]] = {}
+    lib_sec = first_child(tree, "lib_symbols")
+    if lib_sec:
+        for sdef in child_nodes(lib_sec, "symbol"):
+            if len(sdef) < 2:
+                continue
+            pmap: dict[str, tuple[float, float, int]] = {}
+            for sub in child_nodes(sdef, "symbol"):
+                for p in child_nodes(sub, "pin"):
+                    at_n = first_child(p, "at")
+                    num_n = first_child(p, "number")
+                    if at_n and num_n and len(at_n) >= 3 and len(num_n) >= 2:
+                        pmap[str(num_n[1])] = (float(at_n[1]), float(at_n[2]), int(round(float(at_n[3]))) % 360 if len(at_n) >= 4 else 0)
+            lib_pins[str(sdef[1])] = pmap
+
+    def _pt_key(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 100)), int(round(y * 100)))
+
+    removed_pin_pts: set[tuple[int, int]] = set()
+    active_pin_pts: set[tuple[int, int]] = set()
+    for sym in child_nodes(tree, "symbol"):
+        lid_n = first_child(sym, "lib_id")
+        at_n = first_child(sym, "at")
+        mir_n = first_child(sym, "mirror")
+        lib_id = str(lid_n[1]) if (lid_n and len(lid_n) >= 2) else ""
+        sx = float(at_n[1]) if (at_n and len(at_n) >= 3) else 0.0
+        sy = float(at_n[2]) if (at_n and len(at_n) >= 3) else 0.0
+        srot = float(at_n[3]) if (at_n and len(at_n) >= 4) else 0.0
+        smir = str(mir_n[1]) if (mir_n and len(mir_n) >= 2) else ""
+        ref = ""
+        for prop in child_nodes(sym, "property"):
+            if len(prop) >= 3 and str(prop[1]) == "Reference":
+                ref = str(prop[2])
+                break
+        target_set = removed_pin_pts if ref in remove_refs else active_pin_pts
+        for _pnum, (lx, ly, _ang) in lib_pins.get(lib_id, {}).items():
+            wx, wy = _sch_pin_world(sx, sy, lx, ly, srot, smir)
+            target_set.add(_pt_key(wx, wy))
+
+    # Build wire graph to identify wire components exclusively serving removed pins (no active pin attached)
+    blocks = _extract_top_level_sch_blocks(sch_text, {"symbol", "wire", "label", "global_label", "hierarchical_label", "no_connect"})
+    wire_infos: list[tuple[int, tuple[int, int], tuple[int, int]]] = []
+    adj: dict[tuple[int, int], list[int]] = {}
+    for bi, (_s, _e, tag, blk) in enumerate(blocks):
+        if tag == "wire":
+            pts = re.findall(r"\(xy\s+([-\d.]+)\s+([-\d.]+)\)", blk)
+            if len(pts) >= 2:
+                p0 = _pt_key(float(pts[0][0]), float(pts[0][1]))
+                p1 = _pt_key(float(pts[-1][0]), float(pts[-1][1]))
+                wire_infos.append((bi, p0, p1))
+                adj.setdefault(p0, []).append(len(wire_infos) - 1)
+                adj.setdefault(p1, []).append(len(wire_infos) - 1)
+
+    drop_block_indices: set[int] = set()
+    dangling_pts: set[tuple[int, int]] = set(removed_pin_pts) - active_pin_pts
+    visited_wires: set[int] = set()
+    for wi in range(len(wire_infos)):
+        if wi in visited_wires:
+            continue
+        comp_wires: list[int] = []
+        comp_pts: set[tuple[int, int]] = set()
+        stack = [wi]
+        visited_wires.add(wi)
+        while stack:
+            cur_w = stack.pop()
+            comp_wires.append(cur_w)
+            _bi, p0, p1 = wire_infos[cur_w]
+            comp_pts.add(p0)
+            comp_pts.add(p1)
+            for pt in (p0, p1):
+                for nxt_w in adj.get(pt, ()):
+                    if nxt_w not in visited_wires:
+                        visited_wires.add(nxt_w)
+                        stack.append(nxt_w)
+        if (comp_pts & removed_pin_pts) and not (comp_pts & active_pin_pts):
+            for cw in comp_wires:
+                drop_block_indices.add(wire_infos[cw][0])
+            dangling_pts.update(comp_pts)
+
+    removed_refs: list[str] = []
+    for bi, (_s, _e, tag, blk) in enumerate(blocks):
+        if tag == "symbol":
+            m_ref = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+            ref = m_ref.group(1) if m_ref else None
+            if ref and ref in remove_refs:
+                drop_block_indices.add(bi)
+                removed_refs.append(ref)
+        elif tag in ("label", "global_label", "hierarchical_label", "no_connect"):
+            m_at = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)", blk)
+            if m_at:
+                pt = _pt_key(float(m_at.group(1)), float(m_at.group(2)))
+                if pt in dangling_pts and pt not in active_pin_pts:
+                    drop_block_indices.add(bi)
+
+    if not drop_block_indices:
+        return sch_text, removed_refs
+
+    out_parts: list[str] = []
+    last = 0
+    for bi in sorted(drop_block_indices):
+        s, e, _tag, _blk = blocks[bi]
+        out_parts.append(sch_text[last:s])
+        last = e
     out_parts.append(sch_text[last:])
-    return "".join(out_parts), removed
+    return "".join(out_parts), removed_refs
 
 
 def create_schematic(
@@ -467,6 +611,98 @@ def create_schematic(
     comp_xy = _auto_place_components(components, start_y=start_y)
     endpoints = _compute_pin_sheet_endpoints(components, comp_xy, real_symbol_pins=real_symbol_pins)
 
+    if append and destination.is_file():
+        existing = destination.read_text(encoding="utf-8")
+        m_root_uid = re.search(r'^\s*\(uuid\s+"([^"]+)"\)', existing, re.MULTILINE)
+        existing_proj_uuid = m_root_uid.group(1) if m_root_uid else _uid()
+
+        new_defs = [
+            defn
+            for lib_id, defn in definitions.items()
+            if f'(symbol "{lib_id}"' not in existing
+        ]
+        new_insts = [
+            _instance(
+                existing_proj_uuid,
+                project_name,
+                component,
+                lib_ids[str(component["reference"])],
+                pin_uuids[str(component["reference"])],
+                comp_xy[str(component["reference"])],
+            )
+            for component in components
+        ]
+        existing_info = read_schematic(str(destination), compact=False, recursive=False)
+        existing_endpoints: dict[tuple[str, str], tuple[float, float, float, float, int]] = {}
+        for comp in existing_info.get("components") or []:
+            cref = str(comp.get("reference", ""))
+            cat = comp.get("at") or [0.0, 0.0, 0.0]
+            cx_s = float(cat[0])
+            cy_s = float(cat[1]) if len(cat) > 1 else 0.0
+            for pnum, pxy in (comp.get("pins") or {}).items():
+                px_e, py_e = float(pxy[0]), float(pxy[1])
+                if abs(px_e - cx_s) >= abs(py_e - cy_s):
+                    go_left = px_e < cx_s
+                    sx_e = round(px_e - 5.08, 4) if go_left else round(px_e + 5.08, 4)
+                    existing_endpoints[(cref, str(pnum))] = (px_e, py_e, sx_e, py_e, 180 if go_left else 0)
+                else:
+                    go_up = py_e < cy_s
+                    sy_e = round(py_e - 5.08, 4) if go_up else round(py_e + 5.08, 4)
+                    existing_endpoints[(cref, str(pnum))] = (px_e, py_e, px_e, sy_e, 90 if go_up else 270)
+
+        merged_endpoints = {**existing_endpoints, **endpoints}
+        new_wires: list[str] = []
+        for net in nets:
+            name = str(net["name"])
+            for key in _iter_net_connections(net):
+                if key not in merged_endpoints:
+                    raise ValueError(f"Net {name!r} references unknown pin {key[0]}:{key[1]}.")
+                px, py, sx_end, sy_end, lbl_ang = merged_endpoints[key]
+                new_wires.append(
+                    f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(sy_end)})\n'
+                    '\t\t)\n\t\t(stroke (width 0) (type default))\n'
+                    f'\t\t(uuid "{_uid()}")\n\t)'
+                )
+                new_wires.append(_label(name, sx_end, sy_end, angle=lbl_ang))
+
+        updated = existing
+        removed_refs: list[str] = []
+        if remove_references:
+            updated, removed_refs = _remove_schematic_symbols_by_ref(
+                updated, {str(r).strip() for r in remove_references if str(r).strip()}
+            )
+        if new_defs:
+            lib_sym_empty = re.search(r"\t\(lib_symbols\s*\)", updated)
+            if lib_sym_empty:
+                updated = (
+                    updated[: lib_sym_empty.start()]
+                    + "\t(lib_symbols\n"
+                    + "\n".join(new_defs)
+                    + "\n\t)"
+                    + updated[lib_sym_empty.end() :]
+                )
+            else:
+                lib_close = re.search(r"\n\t\)\s*\n\t\((?:text|symbol|wire|label|no_connect|sheet|sheet_instances)\b", updated)
+                if lib_close:
+                    updated = updated[: lib_close.start()] + "\n" + "\n".join(new_defs) + updated[lib_close.start() :]
+        insert_pos = updated.rfind("\t(sheet_instances")
+        if insert_pos == -1:
+            insert_pos = updated.rfind(")")
+        body_add = "\n".join(new_insts + new_wires)
+        if body_add:
+            updated = updated[:insert_pos] + body_add + "\n" + updated[insert_pos:]
+        destination.write_text(updated, encoding="utf-8")
+        return {
+            "status": "ok",
+            "mode": "append",
+            "output_path": str(destination),
+            "project_name": project_name,
+            "removed_references": removed_refs,
+            "component_count": len(components),
+            "net_count": len(nets),
+            "connection_count": _normalize_nets_count(nets),
+        }
+
     paper = "A3" if len(components) > 12 else "A4"
     project_uuid = _uid()
     lines = [
@@ -517,79 +753,6 @@ def create_schematic(
             lines.append(_label(name, sx_end, sy_end, angle=lbl_ang))
     lines.extend(["\t(sheet_instances", '\t\t(path "/"', '\t\t\t(page "1")', "\t\t)", "\t)", "\t(embedded_fonts no)", ")"])
 
-    if append and destination.is_file():
-        existing = destination.read_text(encoding="utf-8")
-        m_root_uid = re.search(r'^\s*\(uuid\s+"([^"]+)"\)', existing, re.MULTILINE)
-        existing_proj_uuid = m_root_uid.group(1) if m_root_uid else _uid()
-
-        new_defs = [
-            defn
-            for lib_id, defn in definitions.items()
-            if f'(symbol "{lib_id}"' not in existing
-        ]
-        new_insts = [
-            _instance(
-                existing_proj_uuid,
-                project_name,
-                component,
-                lib_ids[str(component["reference"])],
-                pin_uuids[str(component["reference"])],
-                comp_xy[str(component["reference"])],
-            )
-            for component in components
-        ]
-        new_wires: list[str] = []
-        for net in nets:
-            name = str(net["name"])
-            for key in _iter_net_connections(net):
-                if key not in endpoints:
-                    continue
-                px, py, sx_end, sy_end, lbl_ang = endpoints[key]
-                new_wires.append(
-                    f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(sx_end)} {_fmt(sy_end)})\n'
-                    '\t\t)\n\t\t(stroke (width 0) (type default))\n'
-                    f'\t\t(uuid "{_uid()}")\n\t)'
-                )
-                new_wires.append(_label(name, sx_end, sy_end, angle=lbl_ang))
-
-        updated = existing
-        removed_refs: list[str] = []
-        if remove_references:
-            updated, removed_refs = _remove_schematic_symbols_by_ref(
-                updated, {str(r).strip() for r in remove_references if str(r).strip()}
-            )
-        if new_defs:
-            lib_sym_empty = re.search(r"\t\(lib_symbols\s*\)", updated)
-            if lib_sym_empty:
-                updated = (
-                    updated[: lib_sym_empty.start()]
-                    + "\t(lib_symbols\n"
-                    + "\n".join(new_defs)
-                    + "\n\t)"
-                    + updated[lib_sym_empty.end() :]
-                )
-            else:
-                lib_close = re.search(r"\n\t\)\s*\n\t\((?:text|symbol|wire|label|no_connect|sheet|sheet_instances)\b", updated)
-                if lib_close:
-                    updated = updated[: lib_close.start()] + "\n" + "\n".join(new_defs) + updated[lib_close.start() :]
-        insert_pos = updated.rfind("\t(sheet_instances")
-        if insert_pos == -1:
-            insert_pos = updated.rfind(")")
-        body_add = "\n".join(new_insts + new_wires)
-        if body_add:
-            updated = updated[:insert_pos] + body_add + "\n" + updated[insert_pos:]
-        destination.write_text(updated, encoding="utf-8")
-        return {
-            "status": "ok",
-            "mode": "append",
-            "output_path": str(destination),
-            "project_name": project_name,
-            "removed_references": removed_refs,
-            "component_count": len(components),
-            "net_count": len(nets),
-            "connection_count": _normalize_nets_count(nets),
-        }
-
     destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {
         "status": "ok",
@@ -638,8 +801,13 @@ def _insert_lib_symbols_and_body(sch_text: str, new_defs: list[str], body_blocks
     return updated
 
 
-def read_schematic(sch_path: str, compact: bool = True) -> dict[str, Any]:
-    """Parse a KiCad 10 `.kicad_sch` into structured components, labels, power symbols, no-connects, and subsheets."""
+def read_schematic(
+    sch_path: str,
+    compact: bool = True,
+    recursive: bool = True,
+    _visited: set[str] | None = None,
+) -> dict[str, Any]:
+    """Parse a KiCad 10 `.kicad_sch` (and optional child subsheets) into components, labels, power symbols, and no-connects."""
     try:
         from core.sexpr import child_nodes, first_child, parse_sexpr
     except ImportError:
@@ -649,6 +817,8 @@ def read_schematic(sch_path: str, compact: bool = True) -> dict[str, Any]:
     if not target.is_file():
         return {"status": "error", "error": f"Schematic file not found: {target}"}
 
+    visited = set(_visited or set())
+    visited.add(str(target))
     text = target.read_text(encoding="utf-8", errors="replace")
     tree = parse_sexpr(text)
 
@@ -675,10 +845,12 @@ def read_schematic(sch_path: str, compact: bool = True) -> dict[str, Any]:
         lid_n = first_child(sym, "lib_id")
         at_n = first_child(sym, "at")
         unit_n = first_child(sym, "unit")
+        mir_n = first_child(sym, "mirror")
         lib_id = str(lid_n[1]) if (lid_n and len(lid_n) >= 2) else ""
         x = float(at_n[1]) if (at_n and len(at_n) >= 3) else 0.0
         y = float(at_n[2]) if (at_n and len(at_n) >= 3) else 0.0
         rot = float(at_n[3]) if (at_n and len(at_n) >= 4) else 0.0
+        mir = str(mir_n[1]) if (mir_n and len(mir_n) >= 2) else ""
         unit = int(unit_n[1]) if (unit_n and len(unit_n) >= 2) else 1
 
         props: dict[str, str] = {}
@@ -699,7 +871,7 @@ def read_schematic(sch_path: str, compact: bool = True) -> dict[str, Any]:
                 entry[opt_k.lower()] = props[opt_k]
         if not compact and lib_id in lib_pins:
             entry["pins"] = {
-                pnum: [round(x + lx, 3), round(y - ly, 3)]
+                pnum: list(_sch_pin_world(x, y, lx, ly, rot, mir))
                 for pnum, (lx, ly, _ang) in lib_pins[lib_id].items()
             }
         if ref.startswith("#") or lib_id.startswith("power:"):
@@ -726,29 +898,268 @@ def read_schematic(sch_path: str, compact: bool = True) -> dict[str, Any]:
             no_connects.append([float(at_n[1]), float(at_n[2])])
 
     subsheets: list[dict[str, Any]] = []
+    child_components: list[dict[str, Any]] = []
+    child_power: list[dict[str, Any]] = []
+    child_labels: list[dict[str, Any]] = []
+    child_nc: list[list[float]] = []
+    child_subsheets: list[dict[str, Any]] = []
+    child_nets: set[str] = set()
     for sh in child_nodes(tree, "sheet"):
         s_props = {str(p[1]): str(p[2]) for p in child_nodes(sh, "property") if len(p) >= 3}
         s_pins = [str(p[1]) for p in child_nodes(sh, "pin") if len(p) >= 2]
-        subsheets.append({
+        sfile = s_props.get("Sheetfile", "")
+        sh_entry: dict[str, Any] = {
             "name": s_props.get("Sheetname", ""),
-            "file": s_props.get("Sheetfile", ""),
+            "file": sfile,
             "pins": s_pins,
-        })
+        }
+        if recursive and sfile:
+            cpath = (target.parent / sfile).resolve()
+            if cpath.is_file() and str(cpath) not in visited:
+                cres = read_schematic(str(cpath), compact=compact, recursive=True, _visited=visited)
+                if cres.get("status") == "ok":
+                    sh_entry["component_count"] = cres["component_count"]
+                    sh_entry["net_names"] = cres["net_names"]
+                    child_components.extend(cres.get("components") or [])
+                    child_power.extend(cres.get("power_symbols") or [])
+                    child_labels.extend(cres.get("labels") or [])
+                    child_nc.extend(cres.get("no_connects") or [])
+                    child_subsheets.extend(cres.get("subsheets") or [])
+                    child_nets.update(cres.get("net_names") or [])
+        subsheets.append(sh_entry)
 
-    unique_nets = sorted({lbl["name"] for lbl in labels})
+    unique_nets = sorted({lbl["name"] for lbl in labels} | child_nets)
+    all_comps = components + child_components
+    all_power = power_symbols + child_power
+    all_labels = labels + child_labels
+    all_nc = no_connects + child_nc
+    all_subsheets = subsheets + child_subsheets
     return {
         "status": "ok",
         "sch_path": str(target),
-        "component_count": len(components),
-        "power_symbol_count": len(power_symbols),
-        "label_count": len(labels),
+        "component_count": len(all_comps),
+        "root_component_count": len(components),
+        "power_symbol_count": len(all_power),
+        "label_count": len(all_labels),
         "net_names": unique_nets,
-        "no_connect_count": len(no_connects),
-        "subsheet_count": len(subsheets),
-        "components": components,
-        "power_symbols": power_symbols,
-        "subsheets": subsheets,
-        **({} if compact else {"labels": labels, "no_connects": no_connects}),
+        "no_connect_count": len(all_nc),
+        "subsheet_count": len(all_subsheets),
+        "components": all_comps,
+        "power_symbols": all_power,
+        "subsheets": all_subsheets,
+        **({} if compact else {"labels": all_labels, "no_connects": all_nc}),
+    }
+
+
+def edit_schematic(
+    sch_path: str,
+    edits: dict[str, Any],
+    output_path: str | None = None,
+) -> dict[str, Any]:
+    """Surgical brownfield `.kicad_sch` editor (`update_properties`, `relabel_pins`, `prefix_rename`, `add_pins_connections`)."""
+    target = Path(sch_path).expanduser().resolve()
+    if not target.is_file():
+        return {"status": "error", "error": f"Schematic file not found: {target}"}
+    dest = Path(output_path).expanduser().resolve() if output_path else target
+
+    text = target.read_text(encoding="utf-8", errors="replace")
+    info = read_schematic(str(target), compact=False, recursive=False)
+    if info.get("status") != "ok":
+        return info
+
+    comp_map = {str(c["reference"]): c for c in info.get("components") or []}
+    updated_props: list[str] = []
+    relabeled_pins: list[str] = []
+    added_conns: list[str] = []
+    errors: list[str] = []
+
+    # 1. update_properties: {REF: {Value|Footprint|LCSC|MPN|Datasheet: new_val}}
+    prop_updates = edits.get("update_properties") or {}
+    if isinstance(prop_updates, dict) and prop_updates:
+        sym_blocks = _extract_top_level_sch_blocks(text, {"symbol"})
+        parts: list[str] = []
+        last = 0
+        for s, e, _tag, blk in sym_blocks:
+            m_ref = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', blk)
+            ref = m_ref.group(1) if m_ref else ""
+            if ref in prop_updates and isinstance(prop_updates[ref], dict):
+                new_blk = blk
+                for k, v in prop_updates[ref].items():
+                    k_str, v_str = str(k), _esc(str(v))
+                    pat = rf'(\(property\s+"{re.escape(k_str)}"\s+)"[^"]*"'
+                    if re.search(pat, new_blk):
+                        new_blk = re.sub(pat, lambda m, vs=v_str: f'{m.group(1)}"{vs}"', new_blk, count=1)
+                    else:
+                        ins_p = new_blk.find("\n\t\t(pin ")
+                        if ins_p == -1:
+                            ins_p = new_blk.rfind(")")
+                        prop_s = _property(k_str, str(v), 0.0, 0.0, hidden=True)
+                        new_blk = new_blk[:ins_p] + "\n" + prop_s + new_blk[ins_p:]
+                parts.append(text[last:s])
+                parts.append(new_blk)
+                last = e
+                updated_props.append(ref)
+        parts.append(text[last:])
+        text = "".join(parts)
+
+    # Helper: build wire connectivity to map pin coordinates -> attached labels
+    def _pt_key(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 100)), int(round(y * 100)))
+
+    def _collect_pin_label_map(sch_txt: str):
+        blks = _extract_top_level_sch_blocks(sch_txt, {"wire", "label", "global_label", "hierarchical_label", "no_connect"})
+        adj: dict[tuple[int, int], set[tuple[int, int]]] = {}
+        lbl_by_pt: dict[tuple[int, int], list[int]] = {}
+        nc_by_pt: dict[tuple[int, int], list[int]] = {}
+        for bi, (_s, _e, tag, blk) in enumerate(blks):
+            if tag == "wire":
+                pts = re.findall(r"\(xy\s+([-\d.]+)\s+([-\d.]+)\)", blk)
+                if len(pts) >= 2:
+                    p0 = _pt_key(float(pts[0][0]), float(pts[0][1]))
+                    p1 = _pt_key(float(pts[-1][0]), float(pts[-1][1]))
+                    adj.setdefault(p0, set()).add(p1)
+                    adj.setdefault(p1, set()).add(p0)
+            elif tag in ("label", "global_label", "hierarchical_label"):
+                m_at = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)", blk)
+                if m_at:
+                    lbl_by_pt.setdefault(_pt_key(float(m_at.group(1)), float(m_at.group(2))), []).append(bi)
+            elif tag == "no_connect":
+                m_at = re.search(r"\(at\s+([-\d.]+)\s+([-\d.]+)", blk)
+                if m_at:
+                    nc_by_pt.setdefault(_pt_key(float(m_at.group(1)), float(m_at.group(2))), []).append(bi)
+        return blks, adj, lbl_by_pt, nc_by_pt
+
+    def _reachable_pts(start_pt: tuple[int, int], adj: dict[tuple[int, int], set[tuple[int, int]]]) -> set[tuple[int, int]]:
+        vis = {start_pt}
+        stk = [start_pt]
+        while stk:
+            cur = stk.pop()
+            for nxt in adj.get(cur, ()):
+                if nxt not in vis:
+                    vis.add(nxt)
+                    stk.append(nxt)
+        return vis
+
+    # 2. relabel_pins: {"U_MIC_AMP.5": "MIC_DIFF_OUT", ...} + prefix_rename: {"refs": [...], "prefix": "P_"}
+    relabel_map: dict[str, str] = {}
+    if isinstance(edits.get("relabel_pins"), dict):
+        relabel_map.update({str(k): str(v) for k, v in edits["relabel_pins"].items()})
+
+    prefix_cfg = edits.get("prefix_rename")
+    blks, adj, lbl_by_pt, nc_by_pt = _collect_pin_label_map(text)
+    lbl_replacements: dict[int, str] = {}
+    new_wire_blocks: list[str] = []
+    drop_nc_indices: set[int] = set()
+
+    if isinstance(prefix_cfg, dict) and prefix_cfg.get("refs") and prefix_cfg.get("prefix"):
+        pref = str(prefix_cfg["prefix"])
+        excl = {str(x) for x in (prefix_cfg.get("exclude_nets") or [])}
+        for ref in prefix_cfg["refs"]:
+            cinfo = comp_map.get(str(ref))
+            if not cinfo:
+                continue
+            for pnum, pxy in (cinfo.get("pins") or {}).items():
+                rpts = _reachable_pts(_pt_key(float(pxy[0]), float(pxy[1])), adj)
+                for pt in rpts:
+                    for bi in lbl_by_pt.get(pt, ()):
+                        blk = blks[bi][3]
+                        m_lbl = re.match(r'\((label|global_label|hierarchical_label)\s+"([^"]+)"', blk)
+                        if m_lbl:
+                            old_name = m_lbl.group(2)
+                            if old_name in excl or old_name.startswith(pref):
+                                continue
+                            clean_old = old_name.lstrip("/")
+                            new_name = f"{pref}{clean_old}"
+                            lbl_replacements[bi] = re.sub(
+                                r'^(\((?:label|global_label|hierarchical_label)\s+)"[^"]+"',
+                                rf'\1"{_esc(new_name)}"',
+                                blk,
+                                count=1,
+                            )
+                            relabeled_pins.append(f"{ref}.{pnum}:{old_name}->{new_name}")
+
+    for pin_spec, new_net in relabel_map.items():
+        if "." not in pin_spec:
+            errors.append(f"Invalid pin spec '{pin_spec}' (use 'REF.PIN').")
+            continue
+        ref, pnum = pin_spec.split(".", 1)
+        cinfo = comp_map.get(ref.strip())
+        pxy = (cinfo.get("pins") or {}).get(pnum.strip()) if cinfo else None
+        if not pxy:
+            errors.append(f"Pin not found: {pin_spec}")
+            continue
+        rpts = _reachable_pts(_pt_key(float(pxy[0]), float(pxy[1])), adj)
+        hit_lbl = False
+        for pt in rpts:
+            for bi in lbl_by_pt.get(pt, ()):
+                blk = blks[bi][3]
+                lbl_replacements[bi] = re.sub(
+                    r'^(\((?:label|global_label|hierarchical_label)\s+)"[^"]+"',
+                    lambda m, nn=_esc(new_net): f'{m.group(1)}"{nn}"',
+                    blk,
+                    count=1,
+                )
+                hit_lbl = True
+            for bi in nc_by_pt.get(pt, ()):
+                drop_nc_indices.add(bi)
+        if not hit_lbl:
+            px, py = float(pxy[0]), float(pxy[1])
+            cx_s = float((cinfo.get("at") or [px])[0])
+            go_left = px < cx_s
+            ex = round(px - 5.08, 4) if go_left else round(px + 5.08, 4)
+            new_wire_blocks.append(
+                f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(ex)} {_fmt(py)})\n'
+                f'\t\t)\n\t\t(stroke (width 0) (type default))\n\t\t(uuid "{_uid()}")\n\t)'
+            )
+            new_wire_blocks.append(_label(new_net, ex, py, angle=180 if go_left else 0))
+        relabeled_pins.append(f"{pin_spec}->{new_net}")
+
+    # 3. add_pins_connections: [{"reference": "U1", "pin": "5", "net": "NET_X"}]
+    for conn in edits.get("add_pins_connections") or []:
+        if not isinstance(conn, dict):
+            continue
+        ref = str(conn.get("reference", "")).strip()
+        pnum = str(conn.get("pin", conn.get("pad", ""))).strip()
+        net_n = str(conn.get("net", "")).strip()
+        cinfo = comp_map.get(ref)
+        pxy = (cinfo.get("pins") or {}).get(pnum) if cinfo else None
+        if not pxy or not net_n:
+            errors.append(f"Cannot connect pin {ref}.{pnum} to '{net_n}'.")
+            continue
+        pk = _pt_key(float(pxy[0]), float(pxy[1]))
+        for bi in nc_by_pt.get(pk, ()):
+            drop_nc_indices.add(bi)
+        px, py = float(pxy[0]), float(pxy[1])
+        cx_s = float((cinfo.get("at") or [px])[0])
+        go_left = px < cx_s
+        ex = round(px - 5.08, 4) if go_left else round(px + 5.08, 4)
+        new_wire_blocks.append(
+            f'\t(wire\n\t\t(pts\n\t\t\t(xy {_fmt(px)} {_fmt(py)}) (xy {_fmt(ex)} {_fmt(py)})\n'
+            f'\t\t)\n\t\t(stroke (width 0) (type default))\n\t\t(uuid "{_uid()}")\n\t)'
+        )
+        new_wire_blocks.append(_label(net_n, ex, py, angle=180 if go_left else 0))
+        added_conns.append(f"{ref}.{pnum}->{net_n}")
+
+    # Apply label replacements & no_connect removals cleanly from back to front
+    touched = sorted(set(lbl_replacements.keys()) | drop_nc_indices, reverse=True)
+    for bi in touched:
+        s, e, _tag, _blk = blks[bi]
+        if bi in drop_nc_indices:
+            text = text[:s] + text[e:]
+        else:
+            text = text[:s + 1] + lbl_replacements[bi] + text[e:]
+
+    if new_wire_blocks:
+        text = _insert_lib_symbols_and_body(text, [], new_wire_blocks)
+
+    dest.write_text(text, encoding="utf-8")
+    return {
+        "status": "ok" if not errors else "partial",
+        "sch_path": str(dest),
+        "updated_properties": updated_props,
+        "relabeled_pins": relabeled_pins,
+        "added_connections": added_conns,
+        "errors": errors,
     }
 
 
@@ -806,8 +1217,21 @@ def add_power_symbols(
     body_blocks: list[str] = []
     added_refs: list[str] = []
 
+    # Auto-compute free Y below existing symbols (including pin extents) and sheets (including sheet height)
+    bottom_ys: list[float] = []
+    for _s, _e, _tag, _blk in _extract_top_level_sch_blocks(existing, {"symbol", "sheet"}):
+        m_at = re.search(r"\(at\s+[-\d.]+\s+([-\d.]+)", _blk)
+        if not m_at:
+            continue
+        y0 = float(m_at.group(1))
+        if _tag == "sheet":
+            m_sz = re.search(r"\(size\s+[-\d.]+\s+([-\d.]+)\)", _blk)
+            y0 += float(m_sz.group(1)) if m_sz else 15.24
+        else:
+            y0 += 12.7
+        bottom_ys.append(y0)
     base_x = 25.4
-    base_y = 25.4
+    base_y = _snap(max(bottom_ys) + 15.24) if bottom_ys else 25.4
 
     def _ensure_power_def(sym_name: str, is_flag: bool) -> str:
         lid = f"power:{sym_name}"
@@ -924,8 +1348,25 @@ def add_subsheet(
     if not parent.is_file():
         return {"status": "error", "error": f"Parent schematic not found: {parent}"}
 
-    sx = _snap(float(at[0])) if (at and len(at) >= 2) else 25.4
-    sy = _snap(float(at[1])) if (at and len(at) >= 2) else 25.4
+    parent_text = parent.read_text(encoding="utf-8", errors="replace")
+    if at and len(at) >= 2:
+        sx = _snap(float(at[0]))
+        sy = _snap(float(at[1]))
+    else:
+        bottom_ys: list[float] = []
+        for _s, _e, _tag, _blk in _extract_top_level_sch_blocks(parent_text, {"symbol", "sheet"}):
+            m_at = re.search(r"\(at\s+[-\d.]+\s+([-\d.]+)", _blk)
+            if not m_at:
+                continue
+            y0 = float(m_at.group(1))
+            if _tag == "sheet":
+                m_sz = re.search(r"\(size\s+[-\d.]+\s+([-\d.]+)\)", _blk)
+                y0 += float(m_sz.group(1)) if m_sz else 15.24
+            else:
+                y0 += 12.7
+            bottom_ys.append(y0)
+        sx = 25.4
+        sy = _snap(max(bottom_ys) + 15.24) if bottom_ys else 25.4
     sw = _snap(float(size[0])) if (size and len(size) >= 2) else 35.56
     sh = _snap(float(size[1])) if (size and len(size) >= 2) else max(15.24, _snap((len(pins or []) + 2) * 2.54))
 
@@ -982,6 +1423,7 @@ def add_subsheet(
 
     child_path = parent.parent / sheet_file
     if not child_path.is_file():
+        child_path.parent.mkdir(parents=True, exist_ok=True)
         child_lines = [
             "(kicad_sch",
             f"\t(version {VERSION})",
