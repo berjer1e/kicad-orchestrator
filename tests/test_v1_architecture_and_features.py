@@ -123,10 +123,12 @@ class TestV1BugfixesAndCore(unittest.TestCase):
             server.pcb_traces(
                 action="edit",
                 pcb_path=pcb,
-                add_segments=[
-                    {"start": [12.5, 29.0], "end": [64.2, 30.0], "width": 0.15, "layer": "F.Cu", "net": "+3V3"},
-                    {"start": [12.5, 31.0], "end": [65.8, 30.0], "width": 0.5, "layer": "B.Cu", "net": "GND"},
-                ],
+                options={
+                    "add_segments": [
+                        {"start": [12.5, 29.0], "end": [64.2, 30.0], "width": 0.15, "layer": "F.Cu", "net": "+3V3"},
+                        {"start": [12.5, 31.0], "end": [65.8, 30.0], "width": 0.5, "layer": "B.Cu", "net": "GND"},
+                    ]
+                },
             )
             audit = server.pcb_audit(pcb_path=pcb, check="all")
             self.assertFalse(audit["passed"])
@@ -421,20 +423,22 @@ class TestV1EngineeringFeatures(unittest.TestCase):
             dp = server.pcb_traces(
                 action="route_diff_pair",
                 pcb_path=pcb,
-                net_p="USB_DP",
-                net_n="USB_DM",
-                waypoints=[[30, 25], [40, 25], [45, 30]],
                 trace_width_mm=0.2,
-                gap_mm=0.18,
+                options={
+                    "net_p": "USB_DP",
+                    "net_n": "USB_DM",
+                    "waypoints": [[30, 25], [40, 25], [45, 30]],
+                    "gap_mm": 0.18,
+                },
             )
             self.assertEqual(dp["status"], "ok")
             self.assertLess(dp["skew_mm"], 0.5)
 
-            st_th = server.pcb_traces(action="via_stitch", pcb_path=pcb, stitch_mode="thermal_pad", target_ref="U1", target_pad="5", spacing_mm=1.1)
+            st_th = server.pcb_traces(action="via_stitch", pcb_path=pcb, options={"stitch_mode": "thermal_pad", "target_ref": "U1", "target_pad": "5", "spacing_mm": 1.1})
             self.assertEqual(st_th["status"], "ok")
             self.assertGreaterEqual(st_th["added_vias"], 4)
 
-            st_per = server.pcb_traces(action="via_stitch", pcb_path=pcb, nets=["GND"], stitch_mode="perimeter", spacing_mm=8.0)
+            st_per = server.pcb_traces(action="via_stitch", pcb_path=pcb, nets=["GND"], options={"stitch_mode": "perimeter", "spacing_mm": 8.0})
             self.assertEqual(st_per["status"], "ok")
             self.assertGreater(st_per["added_vias"], 5)
 
@@ -561,7 +565,7 @@ class TestV1EngineeringFeatures(unittest.TestCase):
             server.pcb_zones(action="add_copper", pcb_path=pcb, zones=[{"net": "GND", "layer": "In1.Cu", "inset_mm": 0.5}])
             server.pcb_nets(action="set_netclasses", pcb_path=pcb, preset="jlcpcb_4layer")
             server.pcb_traces(action="fanout", pcb_path=pcb, nets=["GND"])
-            rt = server.pcb_traces(action="autoroute", pcb_path=pcb, router="astar", clearance_mm=0.2, min_width_mm=0.2)
+            rt = server.pcb_traces(action="autoroute", pcb_path=pcb, router="astar", clearance_mm=0.2, options={"min_width_mm": 0.2})
             self.assertEqual(rt["status"], "ok", rt)
 
             drc = server.run_validations(target_path=pcb, validation_type="drc", schematic_parity=False, refill_zones=True, compact=True)

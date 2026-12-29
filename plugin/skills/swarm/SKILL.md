@@ -27,12 +27,13 @@ the final gate and must stop on unresolved design decisions or missing pad assig
 
 ## Fallback mode
 
-If workers are unavailable, quota-limited, or denied, run the deterministic tools directly:
+If workers are unavailable, quota-limited, or denied (and ALWAYS for any single-board project), run the deterministic MCP tools directly:
 
-1. `create_netlist_from_bom` and `create_schematic`
-2. `run_electrical_pipeline` with `netlist_path` and optional `gnd_zone`
-3. `run_validations` for ERC, DRC, and locks
-4. `inspect_pcb_layout`, `find_unrouted_pads`, `analyze_pcb_traces`, and `check_mechanical_fit`
+1. `project(action="create"|"parse_bom")` + `schematic(action="create"|"read"|"edit"|"append"|"remove")` / `circuit_block`
+2. `pcb_nets(action="sync_from_schematic", place_missing_footprints=True)` + `pcb_nets(action="set_netclasses")`
+3. `pcb_layout` (`outline_spec`, `mouse_bites`, `board_only`) + `pcb_placement` + `pcb_zones`
+4. `pcb_traces(action="autoroute"|"fanout"|"widen"|"diff_pair"|"via_stitch", options={...})` (or `run_electrical_pipeline`)
+5. `run_validations(validation_type="erc"|"drc"|"locks")` + `pcb_audit(check="all", compact=True)` + `pcb_audit(check="spatial")` + `export_project`
 
 Return `PASS`, `PASS WITH WARNINGS`, or `BLOCKED` with exact artifact paths and tool results.
 Never report a clean electrical design without actual ERC/DRC output.

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kicad-orchestrator"
-version = "1.0.0"
-description = "AI-first KiCad 10 MCP server (15 tools) with Dual Headless/Live IPC backend, RuleEngine audits, circuit blocks, engineering calculators, Specctra Freerouting, and deterministic RL/SFT verification."
+version = "2.0.0"
+description = "AI-first KiCad 10 MCP server (15 tools) with Zero-Python brownfield schematic/PCB CRUD, Dual Headless/Live IPC backend, RuleEngine + 2D vector spatial index, Specctra Freerouting, and automatic RL/SFT trajectory logging."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-or-later"

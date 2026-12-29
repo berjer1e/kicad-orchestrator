@@ -1,12 +1,12 @@
 {
   "name": "kicad-orchestrator",
   "displayName": "KiCad Orchestrator",
-  "version": "1.0.0",
-  "description": "AI-first KiCad 10 hardware design suite (15 MCP tools) with Dual Backend (Headless S-expr/kicad-cli + Live KiCad 10 IPC API), verified circuit blocks, SI/PI/thermal/HV calculators, LCSC/EasyEDA importer, true headless F8 sync, 2.5D placement, keepouts, diff pairs, via stitching, RuleEngine audits, Vision-in-the-Loop crops, and full KiCad 10 manufacturing exports.",
+  "version": "2.0.0",
+  "description": "AI-first KiCad 10 hardware design suite (15 MCP tools, Zero-Python brownfield ready, RL/GRPO trajectory logging) with Dual Backend (Headless S-expr/kicad-cli + Live KiCad 10 IPC API), vector spatial vision, single-threaded route-first Freerouting, break-away mouse-bites, verified circuit blocks, RuleEngine audits, mm-grid/DRC crops, and JLCPCB manufacturing exports.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Спроєктуй 4-шарову плату в KiCad 10 від ідеї до прототипу: додай блоки USB-C + Buck DC-DC + MCU, прорахуй імпеданс/струм, синхронізуй схему в PCB, розстав і розведи з 0 DRC",
-    "Проведи повний RuleEngine-аудит .kicad_pcb (IPC-2221, ΔU, decoupling, keepout, return path, diff-pair skew, 2.5D мезоніни) та виправ знайдені проблеми транзакційно",
-    "Імпортуй компонент за LCSC ID, зроби JLCPCB preflight BOM (Basic vs Extended), заший GND via-stitching і експортуй Gerber, Drill, POS, BOM, STEP та збільшені crop-види"
+    "Спроєктуй або перероби 4-шарову плату в KiCad 10 виключно через MCP: відредагуй схему, зроби відломну панель з mouse-bites і keepout, прожени Place↔Route цикл із -mt 1 Freerouting до 0 ERC / 0 DRC",
+    "Проведи компактний RuleEngine-аудит .kicad_pcb (IPC-2221, ΔU, decoupling, keepout, return path, diff-pair skew) + просторовий 2D-дайджест і виправ знайдені проблеми транзакційно",
+    "Імпортуй компонент за LCSC ID, зроби JLCPCB preflight BOM, заший cutout-безпечний GND via-stitching і експортуй Gerber, Drill, JLCPCB BOM/CPL з коректними поворотами, STEP і crop з мм-сіткою"
   ]
 }

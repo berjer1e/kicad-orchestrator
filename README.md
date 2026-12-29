@@ -2,20 +2,20 @@
 
 ![CI](https://github.com/berjer1e/kicad-orchestrator/actions/workflows/ci.yml/badge.svg)
 ![KiCad 9/10](https://img.shields.io/badge/KiCad-9%20%7C%2010-314cb0?style=for-the-badge)
-![MCP Tools](https://img.shields.io/badge/MCP%20Tools-10-059669?style=for-the-badge)
+![MCP Tools](https://img.shields.io/badge/MCP%20Tools-15-059669?style=for-the-badge)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=for-the-badge)
 ![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue?style=for-the-badge)
 
 > [!IMPORTANT]
 > **100% AI-Generated Hardware Design & Verification Suite.** Always review exported Gerbers, drill maps, 3D renders, and KiCad ERC/DRC reports before sending boards to fabrication.
 
-## Key Capabilities
+## Key Capabilities (v2.0.0)
 
-- **10 Unified CRUD/Workflow MCP Tools** (`mcp_server/server.py`) — compact JSON schemas (`mcp_server/schemas/*.json`), zero `pcbnew` SWIG/wxWidgets hangs, and lock-safe staging when KiCad GUI holds `~*.lck`.
-- **Pure-Python Specctra `.dsn`/`.ses` Bridge** (`mcp_server/specctra_bridge.py`) — drives `Freerouting` headlessly across Windows, macOS, and Linux, caps pad-entry widths inside `2.54 mm` headers / fine-pitch footprints, and widens open-board power trunks with neighbor-clearance protection (plus built-in A* fallback).
-- **2-Layer & 4-Layer PCB Stackups** — `project(action="create", layers=2|4)`, `jlcpcb_4layer` netclass preset, custom `.kicad_dru` rules, and `pcb_traces(action="fanout")` for SMD plane escape vias.
-- **Pre-Placement Geometry & Ratsnest Quality** — `pcb_layout(action="footprint_info")` exposes courtyard+pad bounding boxes, `center_offset`, `min_pad_gap_mm`, and `"PCB edge"` direction; `anchor="center"` places parts by true center; `pcb_audit(check="ratsnest")` measures HPWL and airwire crossings before routing.
-- **Hardware-Aware Audits** — IPC-2221 trace widths, voltage drop (`ΔU = I·R`), explicit `GND` routing, edge-connector orientation (`facing_sideways` / `facing_inward`), mezzanine Z-clearance, and global neighbor-aware silkscreen cleanup.
+- **15 AI-First MCP Tools** (`mcp_server/server.py`) — slim, LLM-friendly JSON schemas (`mcp_server/schemas/*.json`, including 14-param `pcb_traces` with `options={...}`), Dual Headless + Live KiCad 10 IPC (`kicad-python`) backend, and lock-safe staging (`~*.kicad_pro.lck` never blocks headless edits).
+- **Zero-Python Brownfield Schematic & PCB CRUD** — `schematic(action="read"|"edit"|"append"|"remove")` (recursive subsheets, clean wire/label removal, `append` to existing pins, `update_properties`/`relabel_pins`/`prefix_rename`), native `mouse_bites` break-away panels & `board_only` footprints, and cross-layer THT 2.5D collision checking.
+- **Full-Geometry Pure-Python Specctra `.dsn`/`.ses` Bridge** (`mcp_server/specctra_bridge.py`) — exports non-rectangular outlines, internal cutouts, rule-area keepouts, `.kicad_dru` HV clearances, and 1-pin obstacle nets to single-threaded `Freerouting` (`-mt 1 -da`), with 4L route-first autorouting + local A* escape fallback.
+- **2D Vector Spatial Vision & Visual Verification** (`mcp_server/spatial_index.py`, `visual_crop.py`) — `< 1 MB` vector spatial index, on-the-fly 2-level coarse/fine rasterization, `pcb_audit(check="spatial")` ASCII/obstacle digest, and `export_project(export_type="crop_region", grid_mm=2.0, drc_markers=...)`.
+- **RuleEngine Audits, SPICE, Manufacturing & RL/SFT Telemetry** — `pcb_audit(check="all", compact=True)` (IPC-2221, `ΔU ≤ 0.1 V`, solid-plane return paths, audio/USB diff pairs), JLCPCB BOM+CPL with package/bottom-side rotation correction, and automatic server-level `(state_before -> tool_call -> state_after -> reward_delta)` JSONL logging with real DRC error counts.
 
 ---
 
@@ -66,20 +66,25 @@ kicad-mcp-tool --save-state-summary examples/calculator/Calculator.kicad_pcb exa
 
 ---
 
-## 10 Consolidated MCP Tools
+## 15 Focused MCP Tools
 
 | Tool | Actions / Modes | Purpose |
 | :--- | :--- | :--- |
-| `project` | `create` (`layers=2\|4`), `parse_bom`, `decisions` (`check`/`load`/`save`) | Create 2/4-layer KiCad projects, parse BOM specs, and persist Design QA Gate answers. |
-| `module` | `list`, `generate` (`footprint`/`symbol`/`both`) | Generate parametric KiCad `.kicad_mod` / `.kicad_sym` modules (`Mini360`, `Mini560`, `MT3608`, `TP4056_HW373`). |
-| `schematic` | `create`, `append`, `remove` | Generate embedded-symbol `.kicad_sch` files on a `2.54 mm` grid with auto-tiling (`A4`/`A3`) and outward stubs. |
-| `pcb_layout` | `read`, `footprint_info`, `add`, `update`, `remove` | Inspect `.kicad_mod` geometry, place with `anchor="center"`, edit outlines/zones/graphics, and run global silkscreen cleanup. |
-| `pcb_nets` | `create_manifest`, `declare`, `assign`, `apply`, `set_netclasses` | Manage netlists, pad net assignments, NetClass presets (`standard_2layer`, `dense_smd`, `high_current`, `jlcpcb_4layer`), and `.kicad_dru` custom rules. |
-| `pcb_traces` | `edit`, `fanout`, `widen`, `autoroute`, `refill_zones` | Edit segments/vias/buses, fan out 4-layer power vias, widen trunks safely, run pure-Python Freerouting / A*, and refill zones. |
-| `pcb_audit` | `all`, `ratsnest`, `unrouted`, `traces`, `mechanical` | Run pre-routing HPWL/crossing audits, unrouted pad checks, IPC-2221 trace/ΔU analysis, and mechanical/edge-connector fit audits. |
+| `project` | `create` (`layers=2\|4`), `parse_bom`, `decisions`, `snapshot`, `rollback`, `list_snapshots` | Create 2/4-layer KiCad projects, parse BOM specs, persist Design QA Gate answers, and manage git-like board snapshots. |
+| `module` | `list`, `lookup_part`, `search`, `verify`, `install`, `generate_custom`, `preflight_bom` | Search/install JLCPCB/LCSC & EasyEDA parts, generate parametric IPC-7351/mezzanine footprints, and run supply-chain preflight. |
+| `schematic` | `read`, `create`, `edit`, `append`, `remove`, `add_power`, `add_no_connect`, `add_subsheet` | Full brownfield KiCad 10 `.kicad_sch` CRUD (recursive subsheets, clean wire/label removal, in-place property/pin edits). |
+| `circuit_block` | `list`, `instantiate` | Stamp verified reusable subcircuit blocks (LDO, buck, USB-C CC, crystal, op-amp, audio IO) with auto-ref prefixing. |
+| `calc_engineering` | `impedance`, `trace_width`, `voltage_drop`, `thermal_vias`, `creepage`, `decoupling` | Deterministic hardware calculators (microstrip/stripline, IPC-2221, ΔU, thermal vias, IPC-2221B HV creepage). |
+| `spice_sim` | `op`, `dc`, `ac`, `tran` | Headless `ngspice` analog/filter/regulator simulation with structured metrics. |
+| `pcb_layout` | `read`, `footprint_info`, `add`, `update`, `remove` | Inspect `.kicad_mod` geometry, place with `anchor="center"` & `board_only`, edit outlines + `mouse_bites`, mirror bottom silkscreen, clean overlaps. |
+| `pcb_placement` | `auto_place`, `place_relative`, `place_cluster`, `snap_edges`, `resolve_collisions`, `optimize_orientations`, `add_standoffs` | Pin-anchored placement, functional clustering, cross-layer THT 2.5D & cutout/keepout collision resolution. |
+| `pcb_zones` | `add_zone`, `add_keepout`, `list_zones`, `remove_zone` | Manage solid copper planes, cutout-aware keepout rule areas, and priority pours. |
+| `pcb_nets` | `create_manifest`, `declare`, `assign`, `apply`, `sync_from_schematic`, `set_netclasses` | Headless F8 schematic-to-PCB sync, slash-safe NetClass presets (`jlcpcb_2layer/4layer`, `pcbway_2layer/4layer`, `DiffPair_90/100`, `RF_50`), `.kicad_dru` rules. |
+| `pcb_traces` | `edit`, `fanout`, `widen`, `autoroute`, `diff_pair`, `via_stitch`, `refill_zones` | Slim 14-param routing API: 4L route-first single-threaded Freerouting + A* escape, IPC-2221 `widen(nets=[...])`, length-matched diff pairs, DRU-safe via stitching. |
+| `pcb_audit` | `all`, `spatial`, `ratsnest`, `unrouted`, `traces`, `mechanical`, `return_paths`, `diff_pairs` | Compact RuleEngine audits (`compact=True`), 2D ASCII/vector spatial digest (`spatial`), IPC-2221/ΔU, solid-plane return paths, and mechanical/edge checks. |
 | `run_electrical_pipeline` | deterministic single-call pipeline | Run lock check → netlist → GND zone → routing → inspection → optional DRC in one call. |
-| `run_validations` | `drc`, `erc`, `footprint`, `symbol`, `locks`, `version` | Run native `kicad-cli` ERC/DRC (with `compact=True` / `errors_only=True`), SVG checks, and `.lck` detection. |
-| `export_project` | `gerbers`, `drill`, `step`, `sch_pdf`, `pcb_svg`, `3d` | Export fabrication and visual review packages with automatic lock-safe zone refill. |
+| `run_validations` | `drc`, `erc`, `spice`, `footprint`, `symbol`, `locks`, `backend_status`, `version` | Run native `kicad-cli` ERC/DRC (with `compact=True` / `errors_only=True`), Live IPC status, and `.lck` detection. |
+| `export_project` | `gerbers`, `drill`, `jlcpcb_bom_cpl`, `step`, `sch_pdf`, `pcb_svg`, `3d`, `crop_region` | Export fabrication packages (JLCPCB rotation-corrected CPL), 3D renders, and mm-grid + DRC-marker `crop_region` PNG/SVG. |
 
 ---
 

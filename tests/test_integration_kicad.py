@@ -118,7 +118,7 @@ class TestKiCadCliIntegration(unittest.TestCase):
                 pcb_path=pcb_path,
                 router="astar",
                 clearance_mm=0.2,
-                min_width_mm=0.2,
+                options={"min_width_mm": 0.2},
             )
             self.assertEqual(rt["status"], "ok", rt)
 

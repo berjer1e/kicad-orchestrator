@@ -1,9 +1,10 @@
-# Shared KiCad v1.0.0 workflow contract (15 AI-first MCP tools)
+# Shared KiCad v2.0.0 workflow contract (15 AI-first MCP tools, Zero-Python)
 
-- Prefer the 15 focused MCP tools or `mcp_server/run_tool.py`; do not hand-craft KiCad S-expressions in chat.
-- Take `project(action="snapshot")` before risky placement/routing edits and `project(action="rollback")` if metrics degrade.
-- Check `run_validations(validation_type="locks")` and `backend_status` before writes (auto-uses Live KiCad 10 IPC when pinned to an open GUI board; otherwise lock-safe Headless staging).
-- Use `calc_engineering` instead of mental math for impedance, IPC-2221 widths/ΔU, thermal vias, and HV creepage.
-- Use `circuit_block` for standard subcircuits, `schematic(action="read")` before editing existing schematics, and `pcb_nets(action="sync_from_schematic", place_missing_footprints=True)` for headless F8 sync.
-- Use `pcb_placement(action="place_relative")` for pin-anchored decoupling/crystals and `pcb_zones(action="add_keepout")` for RF/inductor/HV exclusions.
-- Verify with `pcb_audit(check="all")` (RuleEngine), `run_validations(validation_type="drc"|"erc")`, `module(action="preflight_bom")`, and `export_project(export_type="crop_region")` before sign-off.
+- **Zero-Python rule:** Prefer the 15 focused MCP tools or `mcp_server/run_tool.py`; never write custom Python regex/S-expr patches for `.kicad_sch`/`.kicad_pcb`.
+- **Snapshot & rollback:** Take `project(action="snapshot")` before risky placement/routing edits and `project(action="rollback")` if DRC/RuleEngine metrics degrade.
+- **Locks & backend:** Check `run_validations(validation_type="locks")` and `backend_status` before writes (`~*.kicad_pro.lck` does not block headless `.kicad_pcb`/`.kicad_sch` edits; Live KiCad 10 IPC is auto-used when pinned to an open GUI board).
+- **Engineering & brownfield schematics:** Use `calc_engineering` instead of mental math; use `circuit_block` for verified subcircuits; use `schematic(action="read", recursive=True)` → `schematic(action="edit"|"append"|"remove")` + `pcb_nets(action="sync_from_schematic", place_missing_footprints=True)` for headless F8 sync.
+- **Mechanical & cross-layer 2.5D placement:** Use `pcb_layout(action="update", outline_spec=..., mouse_bites=...)` and `board_only=True` for break-away tabs; use `pcb_placement(action="place_relative"|"place_cluster"|"resolve_collisions")` (enforces cross-layer THT + cutout/keepout awareness) and `pcb_zones(action="add_keepout")`.
+- **Iterative `Place ↔ Route` loop (`<= 5` iterations):** `pcb_traces(action="autoroute", options={...})` runs single-threaded route-first Freerouting (full polygon/cutout/keepout/DRU DSN) → post-route 4L `fanout` → zone refill; adjust with `widen(nets=[...])`, `diff_pair`, `via_stitch`.
+- **Compact verification & spatial vision:** Verify with `pcb_audit(check="all", compact=True)`, `pcb_audit(check="spatial")` (2D ASCII/vector digest), `run_validations(validation_type="drc"|"erc")`, `module(action="preflight_bom")`, and `export_project(export_type="crop_region", grid_mm=2.0, drc_markers=...)` before sign-off.
+- **RL/SFT telemetry:** Set `KICAD_MCP_TRAJECTORY_LOG=1` (+ `KICAD_MCP_TRAJECTORY_DRC=1`) to automatically log `(state_before -> tool_call -> state_after -> reward_delta)` JSONL across all 8 mutating MCP tools.
