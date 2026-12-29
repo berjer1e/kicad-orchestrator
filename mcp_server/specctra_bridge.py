@@ -171,11 +171,18 @@ def export_specctra_dsn(
                 if "*.Cu" in pl_raw or cl in pl_raw:
                     active_lyrs.append(cl)
             if not active_lyrs:
-                active_lyrs = [copper_layers[0]]
+                if str(pad.get("pad_type", "")).lower() == "np_thru_hole":
+                    active_lyrs = list(copper_layers)
+                else:
+                    # Skip non-copper helper pads (e.g. TO-252 F.Paste-only apertures)
+                    continue
 
-            ps_key = f"PS_{'_'.join(active_lyrs)}_{round(sx * 1000):d}x{round(sy * 1000):d}"
+            pshape = str(pad.get("shape", "circle")).lower()
+            use_circle = (pshape == "circle") and (abs(sx - sy) < 0.02)
+            shape_tag = "C" if use_circle else "R"
+            ps_key = f"PS_{shape_tag}_{'_'.join(active_lyrs)}_{round(sx * 1000):d}x{round(sy * 1000):d}"
             if ps_key not in padstack_defs:
-                if abs(sx - sy) < 0.02:
+                if use_circle:
                     sh_lines = "\n".join(
                         f"      (shape (circle {_dsn_quote(cl)} {to_um(sx)}))" for cl in active_lyrs
                     )
@@ -205,10 +212,11 @@ def export_specctra_dsn(
         image_blocks.append(
             f"    (image {_dsn_quote(img_name)}\n" + "\n".join(pin_lines) + "\n    )"
         )
-        side = "back" if str(fp.get("layer", "F.Cu")) == "B.Cu" else "front"
+        # Pin coordinates & copper layers are already in final world board coordinates, so always place `front 0`
+        # to avoid Specctra double-mirroring X and swapping F.Cu<->B.Cu for back-side components.
         place_blocks.append(
             f"    (component {_dsn_quote(img_name)}\n"
-            f"      (place {_dsn_quote(ref)} {to_um(fx)} {to_um(-fy)} {side} 0)\n"
+            f"      (place {_dsn_quote(ref)} {to_um(fx)} {to_um(-fy)} front 0)\n"
             f"    )"
         )
 
@@ -266,7 +274,7 @@ def export_specctra_dsn(
             continue
         wiring_lines.append(
             f"    (via {_dsn_quote(via_ps_name)} {to_um(via['x'])} {to_um(-float(via['y']))} "
-            f"(net {_dsn_quote(vnet)}))"
+            f"(net {_dsn_quote(vnet)}) (type protect))"
         )
 
     layer_lines = "\n".join(

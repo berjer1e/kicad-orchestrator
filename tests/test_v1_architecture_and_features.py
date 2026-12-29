@@ -162,7 +162,7 @@ class TestV1BugfixesAndCore(unittest.TestCase):
                 '\t(layer "F.Cu")\n'
                 '\t(property "Reference" "REF**" (at 1 -2 90) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))\n'
                 '\t(property "Value" "VAL" (at 0 2 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))\n'
-                '\t(pad "1" smd rect (at 2 0 45) (size 1 2) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '\t(pad "1" smd rect (at 2 -1 45) (size 1 2) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 ')\n',
                 encoding="utf-8",
             )
@@ -170,7 +170,37 @@ class TestV1BugfixesAndCore(unittest.TestCase):
             raw = Path(pcb).read_text(encoding="utf-8")
             self.assertIn('(layer "B.Cu")', raw)
             self.assertIn("(justify mirror)", raw)
-            self.assertIn("(at -2 0 315)", raw)
+            # KiCad native B.Cu flip mirrors Y across X-axis (keeping X intact for 3D STEP alignment)
+            self.assertIn("(at 2 1 315)", raw)
+            self.assertIn("(at 1 2 270)", raw)
+
+    def test_kicad10_pad_angle_rotation_and_specctra_paste_skip(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            proj = server.project(action="create", project_dir=str(tdir / "RotP"), project_name="RotP")
+            pcb = proj["files"][0]
+            fp = tdir / "RotPart.kicad_mod"
+            fp.write_text(
+                '(footprint "RotPart"\n'
+                '\t(layer "F.Cu")\n'
+                '\t(property "Reference" "U1" (at 0 -2 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))\n'
+                '\t(property "Value" "VAL" (at 0 2 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))\n'
+                '\t(pad "1" thru_hole roundrect (at 0 0) (size 1.7 1.7) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '\t(pad "" smd roundrect (at 0.5 0.5) (size 0.8 0.8) (layers "F.Paste"))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            server.pcb_layout(action="add", pcb_path=pcb, footprints=[{"fp_path": str(fp), "reference": "U1", "x": 20, "y": 20, "rotation": 0}])
+            server.pcb_layout(action="update", pcb_path=pcb, footprint_placements={"U1": {"x": 20, "y": 20, "rotation": 90}})
+            raw = Path(pcb).read_text(encoding="utf-8")
+            self.assertIn('(pad "1" thru_hole roundrect (at 0 0 90)', raw)
+
+            dsn = tdir / "rot.dsn"
+            specctra_bridge.export_specctra_dsn(pcb, dsn)
+            dsn_txt = dsn.read_text(encoding="utf-8")
+            # Square roundrect pad must export as rect (not circle), and F.Paste-only helper pad must be skipped
+            self.assertIn("(shape (rect F.Cu -850 -850 850 850))", dsn_txt)
+            self.assertNotIn("P2", dsn_txt)
 
     def test_transactions_snapshot_and_rollback(self) -> None:
         with TemporaryDirectory() as tmp:

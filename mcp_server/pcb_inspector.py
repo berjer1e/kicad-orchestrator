@@ -802,6 +802,7 @@ def _parse_footprints_and_pads(
                     "reference": reference,
                     "pad_number": pad_number,
                     "pad_type": pad_type,
+                    "shape": pad_shape,
                     "x": round(gx, 4),
                     "y": round(gy, 4),
                     "size_x": round(pad_w_rot, 4),

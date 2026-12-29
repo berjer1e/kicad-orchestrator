@@ -746,10 +746,14 @@ def _flip_footprint_block(block: str, target_layer: str) -> str:
     body = re.sub(r'"([FB]\.(?:Cu|SilkS|Silkscreen|Mask|Paste|CrtYd|Courtyard|Fab))"', _swap_layers_token, body)
 
     def _mirror_coord_and_angle(m: re.Match[str]) -> str:
-        """Mirror X coordinate and invert optional local rotation angle."""
+        """Mirror Y coordinate (KiCad native B.Cu flip across X-axis) and invert optional local angle."""
         tag, xs, ys, ang_s = m.group(1), m.group(2), m.group(3), m.group(4)
-        nx = -float(xs)
-        ny = float(ys)
+        nx = float(xs)
+        ny = -float(ys)
+        if nx == 0.0:
+            nx = 0.0
+        if ny == 0.0:
+            ny = 0.0
         if ang_s is not None:
             nang = (-float(ang_s)) % 360.0
             return f"({tag} {nx:g} {ny:g} {nang:g})"
@@ -815,14 +819,14 @@ def _update_footprint_block(block: str, spec: dict[str, Any]) -> str:
     if ("x" in spec or "x_mm" in spec) and ("y" in spec or "y_mm" in spec):
         raw_x = float(spec.get("x", spec.get("x_mm", 0.0)))
         raw_y = float(spec.get("y", spec.get("y_mm", 0.0)))
+        m_old_at = re.search(
+            r"\(footprint\s+\"[^\"]+\"(?:\s+\([a-zA-Z0-9_]+[^\)]*\))*?\s+\(at\s+[-0-9.]+\s+[-0-9.]+(?:\s+([-0-9.]+))?\)",
+            updated,
+        )
+        old_rot = float(m_old_at.group(1)) if (m_old_at and m_old_at.group(1) is not None) else 0.0
         rot = spec.get("rotation", spec.get("rotation_deg"))
         if rot is None:
-            m_old_at = re.search(
-                r"\(footprint\s+\"[^\"]+\"(?:\s+\([a-zA-Z0-9_]+[^\)]*\))*?\s+\(at\s+[-0-9.]+\s+[-0-9.]+(?:\s+([-0-9.]+))?\)",
-                updated,
-            )
-            if m_old_at and m_old_at.group(1) is not None:
-                rot = float(m_old_at.group(1))
+            rot = old_rot
         rot_val = float(rot) if rot is not None else 0.0
         x, y = _compute_origin_for_anchor(
             updated,
@@ -842,6 +846,20 @@ def _update_footprint_block(block: str, spec: dict[str, Any]) -> str:
             updated,
             count=1,
         )
+        delta_rot = (rot_val - old_rot) % 360.0
+        if abs(delta_rot) > 1e-6 and abs(delta_rot - 360.0) > 1e-6:
+            def _rot_pad_at(m_pad: re.Match[str]) -> str:
+                prefix, px_s, py_s, pang_s = m_pad.group(1), m_pad.group(2), m_pad.group(3), m_pad.group(4)
+                cur_ang = float(pang_s) if pang_s is not None else 0.0
+                new_ang = round((cur_ang + delta_rot) % 360.0, 4)
+                if new_ang == 0.0:
+                    return f"{prefix}(at {px_s} {py_s})"
+                return f"{prefix}(at {px_s} {py_s} {new_ang:g})"
+            updated = re.sub(
+                r'(\(pad\s+"[^"]*"\s+\S+\s+\S+\s+)\(at\s+([-\d.]+)\s+([-\d.]+)(?:\s+([-\d.]+))?\)',
+                _rot_pad_at,
+                updated,
+            )
 
     if "ref_at" in spec and isinstance(spec["ref_at"], (list, tuple)) and len(spec["ref_at"]) >= 2:
         rx, ry = float(spec["ref_at"][0]), float(spec["ref_at"][1])

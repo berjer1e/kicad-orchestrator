@@ -74,6 +74,9 @@ def build_vrml_text(
     bh = max(0.8, float(spec.board_height))
     bz = max(0.4, float(body_height_mm))
 
+    if not is_mezzanine and spec.pins and all(p.pad_type == "np_thru_hole" for p in spec.pins):
+        return "\n".join(chunks) + "# No solid 3D body for NPTH mounting hole\n"
+
     if is_mezzanine:
         z_pcb = max(2.0, float(standoff_height_mm))
         pcb_t = 1.6
